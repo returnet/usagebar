@@ -1,0 +1,1152 @@
+use AppleScript version "2.4"
+use framework "Foundation"
+use framework "AppKit"
+use scripting additions
+
+-- UsageBar (direction A: number first).
+-- Menu bar: one of four icon styles (vertical bars, horizontal bars, lowest %, selected agent %).
+-- Dropdown: hero (lowest limit, or the selected agent's widest window), then per-agent rows:
+-- % gutter, label/reset, bar with pace tick.
+-- Data: Contents/Resources/fetch.scpt (UsageFetch.applescript) -> ~/Library/Caches/UsageBar/usage.json
+
+property statusItem : missing value
+property theMenu : missing value
+property usageRows : {} -- rows of installed agents only
+property absentAgents : {} -- agents whose CLI is not installed (hidden, greyed out in options)
+property updatedEpoch : 0
+property lastStamp : 0
+property tickSeconds : 10
+property REFRESH_INTERVAL : 300 -- background refresh while nobody is looking
+property OPEN_COOLDOWN : 60 -- opening the menu fetches at once, at most this often
+property FETCH_TIMEOUT : 60 -- give up on the fetching state after this
+property STALE_AFTER : 600
+property lastFetchStart : 0
+property fetchInFlight : false
+property displayAsleep : false
+property screensaverOn : false
+property screenLocked : false
+property sessionInactive : false
+property menuOpen : false
+property openTimer : missing value
+property AGENTS : {"Claude", "Codex", "Agy"}
+property ICON_STYLES : {"vbars", "hbars", "lowest", "agent"}
+property LANGUAGE_CHOICES : {"auto", "en", "ko"}
+property curDark : false -- appearance resolved once per menu build
+property W : 320
+property padX : 14
+property styleOverride : missing value -- preview/tests only: overrides the iconStyle pref
+property agentOverride : missing value -- preview/tests only: overrides the iconAgent pref
+property colorOverride : missing value -- preview/tests only: true/false overrides the iconColor pref
+property paceDeltaOverride : missing value -- preview/tests only: overrides the paceDelta pref
+property languageOverride : missing value -- preview/tests only: overrides the language pref
+property forceDark : missing value -- preview only: true/false overrides the system appearance
+
+-- Strings in English and Korean, in that order.
+property localizedStrings : {¬
+	|five_hour|:{"5h", "5시간"}, ¬
+	|weekly|:{"Weekly", "주간"}, ¬
+	|day_unit|:{"d", "일"}, ¬
+	|hour_unit|:{"h", "시간"}, ¬
+	|minute_unit|:{"m", "분"}, ¬
+	|ago|:{"ago", "전"}, ¬
+	|reset_date_format|:{"MMM d, HH:mm", "MM/dd HH:mm"}, ¬
+	|update_time_format|:{"HH:mm", "HH:mm"}, ¬
+	|reset_unknown|:{"Reset time unknown", "리셋 시간 알 수 없음"}, ¬
+	|reset_expired|:{"Reset · awaiting update", "리셋됨 · 갱신 대기"}, ¬
+	|warn|:{"▲ Running low", "▲ 여유 적음"}, ¬
+	|crit|:{"▲ Almost out", "▲ 거의 소진"}, ¬
+	|tightest_limit|:{"Tightest limit", "가장 빠듯한 한도"}, ¬
+	|selected_agent|:{"Selected agent", "선택 에이전트"}, ¬
+	|remaining|:{"left", "남음"}, ¬
+	|pace_legend|:{"Pace · expected if used evenly", "페이스 · 균등 사용 시 예상 잔량"}, ¬
+	|updated|:{"Updated", "업데이트"}, ¬
+	|fetching|:{"Fetching…", "조회 중…"}, ¬
+	|loading|:{"Loading usage…", "사용량을 불러오는 중…"}, ¬
+	|icon|:{"Icon", "아이콘 표시"}, ¬
+	|vbars|:{"3 bars · vertical", "막대 3개 · 세로"}, ¬
+	|hbars|:{"3 bars · horizontal", "막대 3개 · 가로"}, ¬
+	|lowest|:{"Lowest %", "최저 %"}, ¬
+	|agent|:{"Selected agent %", "선택 에이전트 %"}, ¬
+	|color_icon|:{"Color icon", "컬러 아이콘"}, ¬
+	|pace_delta|:{"Show vs. pace", "페이스 대비 표시"}, ¬
+	|ahead_of_pace|:{"%@ ahead of pace", "페이스보다 %@ 여유"}, ¬
+	|behind_pace|:{"%@ behind pace", "페이스보다 %@ 초과 사용"}, ¬
+	|on_pace|:{"On pace", "페이스와 동일"}, ¬
+	|agent_to_show|:{"Agent to show", "표시할 에이전트"}, ¬
+	|refresh|:{"Refresh", "새로 고침"}, ¬
+	|quit|:{"Quit UsageBar", "UsageBar 종료"}, ¬
+	|language|:{"Language", "언어"}, ¬
+	|language_auto|:{"Automatic (System)", "자동 (시스템)"}, ¬
+	|language_en|:{"English", "English"}, ¬
+	|language_ko|:{"한국어", "한국어"}, ¬
+	|timeout|:{"Timed out", "시간 초과"}, ¬
+	|no_snapshot|:{"No snapshot", "스냅샷 없음"}, ¬
+	|unreadable_snapshot|:{"Couldn’t read snapshot", "스냅샷을 읽을 수 없음"}, ¬
+	|no_data|:{"No data", "데이터 없음"}, ¬
+	|not_installed|:{"Not installed", "설치되지 않음"}, ¬
+	|cli_error|:{"agy error", "agy 오류"}, ¬
+	|unparsed|:{"Couldn’t parse output", "출력을 해석할 수 없음"}, ¬
+	|read_failed|:{"Couldn’t read data", "데이터를 읽을 수 없음"}, ¬
+	|invalid_usage|:{"Couldn’t read usage", "사용량을 읽을 수 없음"}, ¬
+	|invalid_reset|:{"Couldn’t read reset time", "리셋 시간을 읽을 수 없음"}, ¬
+	|invalid_window|:{"Couldn’t read usage window", "사용량 기간을 읽을 수 없음"}}
+
+on run
+	my performSelectorOnMainThread:"setupItem:" withObject:(missing value) waitUntilDone:true
+	my registerObservers()
+	my startFetch()
+end run
+
+on idle
+	my reloadIfChanged()
+	my expireInFlight()
+	if my fetchDue(my nowEpoch(), lastFetchStart, REFRESH_INTERVAL, my isSuppressed()) then my startFetch()
+	return tickSeconds
+end idle
+
+-- ---------------------------------------------------------------- refresh policy
+
+on nowEpoch()
+	return (current application's NSDate's |date|()'s timeIntervalSince1970()) as real
+end nowEpoch
+
+-- pure decision, unit-tested: due when not suppressed and the interval has passed
+on fetchDue(nowE, lastStart, interval, suppressed)
+	if suppressed then return false
+	return (nowE - lastStart) ≥ interval
+end fetchDue
+
+-- Suppress background refresh while the display, screen or session is inactive.
+on isSuppressed()
+	return displayAsleep or screensaverOn or screenLocked or sessionInactive
+end isSuppressed
+
+-- returns true when it just gave up on a fetch
+on expireInFlight()
+	if fetchInFlight and ((my nowEpoch()) - lastFetchStart > FETCH_TIMEOUT) then
+		set fetchInFlight to false
+		return true
+	end if
+	return false
+end expireInFlight
+
+on registerObservers()
+	set wsnc to current application's NSWorkspace's sharedWorkspace()'s notificationCenter()
+	wsnc's addObserver:me selector:"displaySlept:" |name|:(current application's NSWorkspaceScreensDidSleepNotification) object:(missing value)
+	wsnc's addObserver:me selector:"displayWoke:" |name|:(current application's NSWorkspaceScreensDidWakeNotification) object:(missing value)
+	wsnc's addObserver:me selector:"sessionResigned:" |name|:(current application's NSWorkspaceSessionDidResignActiveNotification) object:(missing value)
+	wsnc's addObserver:me selector:"sessionActivated:" |name|:(current application's NSWorkspaceSessionDidBecomeActiveNotification) object:(missing value)
+	set dnc to current application's NSDistributedNotificationCenter's defaultCenter()
+	dnc's addObserver:me selector:"saverStarted:" |name|:"com.apple.screensaver.didstart" object:(missing value)
+	dnc's addObserver:me selector:"saverStopped:" |name|:"com.apple.screensaver.didstop" object:(missing value)
+	dnc's addObserver:me selector:"lockedOn:" |name|:"com.apple.screenIsLocked" object:(missing value)
+	dnc's addObserver:me selector:"lockedOff:" |name|:"com.apple.screenIsUnlocked" object:(missing value)
+end registerObservers
+
+on displaySlept:aNote
+	set displayAsleep to true
+end displaySlept:
+
+on displayWoke:aNote
+	set displayAsleep to false
+end displayWoke:
+
+on saverStarted:aNote
+	set screensaverOn to true
+end saverStarted:
+
+on saverStopped:aNote
+	set screensaverOn to false
+end saverStopped:
+
+on lockedOn:aNote
+	set screenLocked to true
+end lockedOn:
+
+on lockedOff:aNote
+	set screenLocked to false
+end lockedOff:
+
+on sessionResigned:aNote
+	set sessionInactive to true
+end sessionResigned:
+
+on sessionActivated:aNote
+	set sessionInactive to false
+end sessionActivated:
+
+on quit
+	if statusItem is not missing value then current application's NSStatusBar's systemStatusBar()'s removeStatusItem:statusItem
+	continue quit
+end quit
+
+-- ---------------------------------------------------------------- data
+
+on cachePath()
+	return (POSIX path of (path to home folder)) & "Library/Caches/UsageBar/usage.json"
+end cachePath
+
+on startFetch()
+	set lastFetchStart to my nowEpoch()
+	set fetchInFlight to true
+	set fetcher to (POSIX path of (path to me)) & "Contents/Resources/fetch.scpt"
+	do shell script "/usr/bin/osascript " & quoted form of fetcher & " >/dev/null 2>&1 &"
+end startFetch
+
+on reloadIfChanged()
+	set p to my cachePath()
+	set fm to current application's NSFileManager's defaultManager()
+	set attrs to fm's attributesOfItemAtPath:p |error|:(missing value)
+	if attrs is missing value then return
+	set stamp to (attrs's fileModificationDate()'s timeIntervalSince1970()) as real
+	if stamp = lastStamp then return
+	set rawJSON to current application's NSData's dataWithContentsOfFile:p
+	if rawJSON is missing value then return
+	set parsed to current application's NSJSONSerialization's JSONObjectWithData:rawJSON options:0 |error|:(missing value)
+	if parsed is missing value then return
+	set lastStamp to stamp
+	set split to my splitRows((parsed's objectForKey:"rows") as list)
+	set usageRows to item 1 of split
+	set absentAgents to item 2 of split
+	set updatedEpoch to (parsed's objectForKey:"updated") as real
+	set fetchInFlight to false
+	my performSelectorOnMainThread:"refreshTitle:" withObject:(missing value) waitUntilDone:true
+	if menuOpen then my buildMenu()
+end reloadIfChanged
+
+-- {rows of installed agents, names of agents that are not installed}
+on splitRows(allRows)
+	set kept to {}
+	set gone to {}
+	repeat with r in allRows
+		set isAbsent to false
+		try
+			set isAbsent to (|absent| of r) as boolean
+		end try
+		if isAbsent then
+			if (|agent| of r) is not in gone then set end of gone to (|agent| of r) as text
+		else
+			set end of kept to contents of r
+		end if
+	end repeat
+	return {kept, gone}
+end splitRows
+
+on presentAgents()
+	set out to {}
+	repeat with nm in AGENTS
+		if (contents of nm) is not in absentAgents then set end of out to contents of nm
+	end repeat
+	return out
+end presentAgents
+
+-- ---------------------------------------------------------------- localization
+
+on languageChoice()
+	if languageOverride is not missing value then return languageOverride
+	return my prefChoice("language", LANGUAGE_CHOICES, "auto")
+end languageChoice
+
+on languageFor(choiceName, preferred)
+	if choiceName is "ko" or choiceName is "en" then return choiceName
+	if preferred is not {} then
+		set firstLang to item 1 of preferred as text
+		if firstLang is "ko" or firstLang starts with "ko-" or firstLang starts with "ko_" then return "ko"
+	end if
+	return "en"
+end languageFor
+
+on uiLanguage()
+	return my languageFor(my languageChoice(), (current application's NSLocale's preferredLanguages()) as list)
+end uiLanguage
+
+on tr(stringKey)
+	set entryIndex to 0
+	if my uiLanguage() is "ko" then set entryIndex to 1
+	set stringsDict to current application's NSDictionary's dictionaryWithDictionary:localizedStrings
+	set pair to stringsDict's objectForKey:stringKey
+	return (pair's objectAtIndex:entryIndex) as text
+end tr
+
+on fmtDate(epoch, formatKey)
+	set f to current application's NSDateFormatter's alloc()'s init()
+	set localeID to "en_US_POSIX" -- fixed 24h HH:mm regardless of the user's 12h setting
+	if my uiLanguage() is "ko" then set localeID to "ko_KR"
+	f's setLocale:(current application's NSLocale's localeWithLocaleIdentifier:localeID)
+	f's setDateFormat:(my tr(formatKey))
+	return (f's stringFromDate:(current application's NSDate's dateWithTimeIntervalSince1970:epoch)) as text
+end fmtDate
+
+on durationText(secs)
+	if secs < 0 then set secs to 0
+	set totalMin to (secs div 60) as integer
+	set hh to totalMin div 60
+	set mm to (totalMin mod 60) as text
+	if hh ≥ 24 then return ((hh div 24) as text) & my tr("day_unit") & " " & ((hh mod 24) as text) & my tr("hour_unit")
+	if hh > 0 then
+		if (count of mm) < 2 then set mm to "0" & mm
+		return (hh as text) & my tr("hour_unit") & " " & mm & my tr("minute_unit")
+	end if
+	return mm & my tr("minute_unit")
+end durationText
+
+on windowText(lbl)
+	if lbl is "5h" then return my tr("five_hour")
+	if lbl is "7d" then return my tr("weekly")
+	return lbl
+end windowText
+
+on resetText(rowRec)
+	set resetE to |reset| of rowRec
+	set secsLeft to resetE - updatedEpoch
+	-- Old caches have a reset epoch but no reset_expired flag.
+	set resetExpired to resetE is not 0 and secsLeft ≤ 0
+	try
+		set resetExpired to |reset_expired| of rowRec
+	end try
+	if resetExpired or (resetE is not 0 and secsLeft ≤ 0) then return my tr("reset_expired")
+	if resetE = 0 then return my tr("reset_unknown")
+	if secsLeft < 86400 then return "↻ " & my durationText(secsLeft)
+	return "↻ " & my fmtDate(resetE, "reset_date_format")
+end resetText
+
+on ageText(rowRec)
+	set snapshotAge to -1
+	try
+		set snapshotAge to |age| of rowRec
+	end try
+	if snapshotAge ≤ STALE_AFTER then return ""
+	return my durationText(snapshotAge) & " " & my tr("ago")
+end ageText
+
+on errorText(rowRec)
+	try
+		set code to |error| of rowRec
+		set detail to |error_detail| of rowRec
+		if code is "cli_error" and detail is not "" then return my tr(code) & " (" & detail & ")"
+		if code is "read_failed" and detail is in {"invalid_usage", "invalid_reset", "invalid_window"} then return my tr(detail)
+		return my tr(code)
+	on error
+		-- Older caches have no language-neutral error code.
+		return my tr("read_failed")
+	end try
+end errorText
+
+-- ---------------------------------------------------------------- colours
+
+on isDark()
+	if forceDark is not missing value then return forceDark
+	set ap to current application's NSApplication's sharedApplication()'s effectiveAppearance()
+	set nm to (ap's bestMatchFromAppearancesWithNames:{current application's NSAppearanceNameAqua, current application's NSAppearanceNameDarkAqua}) as text
+	return nm contains "Dark"
+end isDark
+
+on rgb(c, a)
+	return current application's NSColor's colorWithSRGBRed:((item 1 of c) / 255) green:((item 2 of c) / 255) blue:((item 3 of c) / 255) alpha:a
+end rgb
+
+-- menu colours use the appearance resolved at the start of buildMenu
+on tone(nm)
+	return my toneFor(nm, curDark)
+end tone
+
+on agentHue(agentName)
+	if agentName is "Claude" then return "claude"
+	if agentName is "Codex" then return "codex"
+	return "agy"
+end agentHue
+
+on toneFor(nm, dk)
+	if nm is "claude" then
+		if dk then return my rgb({230, 128, 92}, 1)
+		return my rgb({196, 85, 47}, 1)
+	else if nm is "codex" then
+		if dk then return my rgb({77, 182, 194}, 1)
+		return my rgb({31, 127, 140}, 1)
+	else if nm is "agy" then
+		if dk then return my rgb({110, 155, 255}, 1)
+		return my rgb({53, 99, 216}, 1)
+	else if nm is "agy2" then
+		if dk then return my rgb({143, 162, 214}, 1)
+		return my rgb({111, 134, 191}, 1)
+	else if nm is "warn" then
+		if dk then return my rgb({255, 159, 10}, 1)
+		return my rgb({255, 149, 0}, 1)
+	else if nm is "warnT" then
+		if dk then return my rgb({255, 179, 64}, 1)
+		return my rgb({154, 83, 0}, 1)
+	else if nm is "crit" then
+		if dk then return my rgb({255, 69, 58}, 1)
+		return my rgb({255, 59, 48}, 1)
+	else if nm is "critT" then
+		if dk then return my rgb({255, 105, 97}, 1)
+		return my rgb({196, 40, 28}, 1)
+	else if nm is "track" then
+		if dk then return my rgb({255, 255, 255}, 0.17)
+		return my rgb({0, 0, 0}, 0.11)
+	else if nm is "divider" then
+		if dk then return my rgb({255, 255, 255}, 0.1)
+		return my rgb({0, 0, 0}, 0.08)
+	else if nm is "tick" then
+		if dk then return my rgb({255, 255, 255}, 0.9)
+		return my rgb({0, 0, 0}, 0.86)
+	end if
+	return current application's NSColor's labelColor()
+end toneFor
+
+on stateText(stv)
+	if stv is "warn" then return my tone("warnT")
+	if stv is "crit" then return my tone("critT")
+	return current application's NSColor's labelColor()
+end stateText
+
+-- ---------------------------------------------------------------- view helpers
+
+on pctText(v)
+	return ((round v rounding as taught in school) as integer as text) & "%"
+end pctText
+
+on mkLabel(parent, txt, sz, wt, col, x, y, w, h, align, tabular)
+	set f to current application's NSTextField's labelWithString:txt
+	if tabular then
+		f's setFont:(current application's NSFont's monospacedDigitSystemFontOfSize:sz weight:wt)
+	else
+		f's setFont:(current application's NSFont's systemFontOfSize:sz weight:wt)
+	end if
+	f's setTextColor:col
+	f's setAlignment:align
+	f's setFrame:{{x, y}, {w, h}}
+	parent's addSubview:f
+	return f
+end mkLabel
+
+on mkRect(parent, col, x, y, w, h, radius)
+	set b to current application's NSBox's alloc()'s initWithFrame:{{x, y}, {w, h}}
+	b's setBoxType:(current application's NSBoxCustom)
+	b's setTitlePosition:(current application's NSNoTitle)
+	b's setBorderWidth:0
+	b's setContentViewMargins:{0, 0}
+	b's setCornerRadius:radius
+	b's setFillColor:col
+	parent's addSubview:b
+	return b
+end mkRect
+
+-- track + fill (remaining) + pace tick (pace < 0: none)
+on mkBar(parent, x, y, w, h, remaining, pace, hueName, stv)
+	my mkRect(parent, my tone("track"), x, y, w, h, h / 2)
+	if remaining > 0 then
+		set fw to w * remaining / 100
+		if fw < h then set fw to h
+		my mkRect(parent, my tone(hueName), x, y, fw, h, h / 2)
+	end if
+	if pace ≥ 0 then
+		set tx to x + w * pace / 100 - 1
+		if tx > x + w - 2 then set tx to x + w - 2
+		if tx < x then set tx to x
+		if stv is "warn" or stv is "crit" then
+			set tc to my tone("warn")
+		else
+			set tc to my tone("tick")
+		end if
+		my mkRect(parent, tc, tx, y - 2, 2, h + 4, 1)
+	end if
+end mkBar
+
+on rectH(fr)
+	try
+		return (height of |size| of fr) as real
+	on error
+		return (item 2 of item 2 of fr) as real
+	end try
+end rectH
+
+on rectW(fr)
+	try
+		return (width of |size| of fr) as real
+	on error
+		return (item 1 of item 2 of fr) as real
+	end try
+end rectW
+
+on mkView(h)
+	return current application's NSView's alloc()'s initWithFrame:{{0, 0}, {W, h}}
+end mkView
+
+on addViewItem(v)
+	set mi to current application's NSMenuItem's alloc()'s initWithTitle:"" action:(missing value) keyEquivalent:""
+	mi's setView:v
+	theMenu's addItem:mi
+end addViewItem
+
+-- ---------------------------------------------------------------- status title
+
+-- icon style: "vbars" | "hbars" | "lowest" | "agent"  (NSUserDefaults iconStyle / iconAgent)
+-- a saved string pref, returned in its canonical spelling from allowed, else fallback
+-- (comparison ignores case, so a value saved as "agy" before the rename reads as "Agy")
+on prefChoice(k, allowed, fallback)
+	set v to current application's NSUserDefaults's standardUserDefaults()'s stringForKey:k
+	if v is missing value then return fallback
+	set v to v as text
+	repeat with a in allowed
+		if v = (contents of a) then return contents of a
+	end repeat
+	return fallback
+end prefChoice
+
+on iconStyle()
+	if styleOverride is not missing value then return styleOverride
+	return my prefChoice("iconStyle", ICON_STYLES, "lowest")
+end iconStyle
+
+on iconAgent()
+	if agentOverride is not missing value then return agentOverride
+	return my prefChoice("iconAgent", AGENTS, "Claude")
+end iconAgent
+
+-- colour icon (agent hues) or monochrome (template image / label colour); default colour
+on iconColored()
+	if colorOverride is not missing value then return colorOverride
+	set v to current application's NSUserDefaults's standardUserDefaults()'s objectForKey:"iconColor"
+	if v is missing value then return true
+	return v as boolean
+end iconColored
+
+on setPref(k, v)
+	current application's NSUserDefaults's standardUserDefaults()'s setObject:v forKey:k
+end setPref
+
+on paceDeltaEnabled()
+	if paceDeltaOverride is not missing value then return paceDeltaOverride
+	return (current application's NSUserDefaults's standardUserDefaults()'s boolForKey:"paceDelta") as boolean
+end paceDeltaEnabled
+
+on supportsPaceDelta(styleName)
+	return styleName is "lowest" or styleName is "agent"
+end supportsPaceDelta
+
+-- Lowest remaining among each agent's widest windows ("" = any present agent).
+on lowestIndex(agentName)
+	if agentName is not "" then return my widestIndex(agentName)
+	set best to 0
+	set bestVal to 1000
+	repeat with nm in my presentAgents()
+		set idx to my widestIndex(contents of nm)
+		if idx > 0 then
+			set v to |remaining| of item idx of usageRows
+			if v < bestVal then
+				set bestVal to v
+				set best to idx
+			end if
+		end if
+	end repeat
+	return best
+end lowestIndex
+
+-- window length in minutes from a label like "5h", "7d", "90m" (unknown: 0)
+on windowMinutes(lbl)
+	try
+		set lbl to lbl as text
+		set n to (text 1 thru -2 of lbl) as integer
+		set u to last character of lbl
+		if u is "d" then return n * 1440
+		if u is "h" then return n * 60
+		if u is "m" then return n
+	end try
+	return 0
+end windowMinutes
+
+-- the agent's widest window (e.g. weekly); ties go to the lowest remaining; 0 if none
+on widestIndex(agentName)
+	set best to 0
+	set bestLen to -1
+	set bestVal to 1000
+	repeat with i from 1 to count of usageRows
+		set r to item i of usageRows
+		if (|agent| of r) is agentName and (|remaining| of r) ≥ 0 then
+			set ln to my windowMinutes(|label| of r)
+			set v to |remaining| of r
+			if ln > bestLen or (ln = bestLen and v < bestVal) then
+				set best to i
+				set bestLen to ln
+				set bestVal to v
+			end if
+		end if
+	end repeat
+	return best
+end widestIndex
+
+-- Keep all rows tied for widest, including both Agy model groups.
+on lowestDelta(agentName)
+	set candidateAgents to my presentAgents()
+	if agentName is not "" then set candidateAgents to {agentName}
+	set best to 0
+	set bestDelta to missing value
+	repeat with nm in candidateAgents
+		set idx to my widestIndex(contents of nm)
+		if idx > 0 then
+			set widestLen to my windowMinutes(|label| of item idx of usageRows)
+			repeat with i from 1 to count of usageRows
+				set r to item i of usageRows
+				if (|agent| of r) is (contents of nm) and (|remaining| of r) ≥ 0 and (my windowMinutes(|label| of r)) = widestLen then
+					-- Older caches may lack pace entirely.
+					set rowPace to -1
+					try
+						set rowPace to (|pace| of r) as real
+					end try
+					if rowPace ≥ 0 then
+						set deltaValue to (|remaining| of r) - rowPace
+						-- tie: prefer the row with less left
+						if best is 0 or deltaValue < bestDelta or (deltaValue = bestDelta and (|remaining| of r) < (|remaining| of item best of usageRows)) then
+							set best to i
+							set bestDelta to deltaValue
+						end if
+					end if
+				end if
+			end repeat
+		end if
+	end repeat
+	return {best, bestDelta}
+end lowestDelta
+
+on percentSelection(styleName, showDelta)
+	set agentName to ""
+	if styleName is "agent" and (my iconAgent()) is not in absentAgents then set agentName to my iconAgent()
+	if showDelta then
+		set deltaChoice to my lowestDelta(agentName)
+		if item 1 of deltaChoice > 0 then return deltaChoice
+	end if
+	return {my lowestIndex(agentName), missing value}
+end percentSelection
+
+on deltaText(deltaValue)
+	set roundedDelta to round deltaValue rounding as taught in school
+	if roundedDelta > 0 then return "+" & my pctText(roundedDelta) & "p"
+	if roundedDelta < 0 then return "−" & my pctText(-roundedDelta) & "p"
+	return "0%p"
+end deltaText
+
+on deltaDescription(deltaValue)
+	set roundedDelta to round deltaValue rounding as taught in school
+	if roundedDelta = 0 then return my tr("on_pace")
+	set phraseKey to "ahead_of_pace"
+	if roundedDelta < 0 then
+		set phraseKey to "behind_pace"
+		set roundedDelta to -roundedDelta
+	end if
+	set phrase to current application's NSString's stringWithString:(my tr(phraseKey))
+	return (phrase's stringByReplacingOccurrencesOfString:"%@" withString:(my pctText(roundedDelta) & "p")) as text
+end deltaDescription
+
+-- hero row: the chosen agent's widest window in agent mode, otherwise the lowest overall
+on heroIndex()
+	if (my iconStyle()) is "agent" and (my iconAgent()) is not in absentAgents then
+		set idx to my widestIndex(my iconAgent())
+		if idx > 0 then return {idx, my tr("selected_agent")}
+	end if
+	return {my lowestIndex(""), my tr("tightest_limit")}
+end heroIndex
+
+on menuBarIsDark()
+	try
+		set ap to statusItem's button()'s effectiveAppearance()
+		set nm to (ap's bestMatchFromAppearancesWithNames:{current application's NSAppearanceNameAqua, current application's NSAppearanceNameDarkAqua}) as text
+		return nm contains "Dark"
+	on error
+		return my isDark()
+	end try
+end menuBarIsDark
+
+-- three bars (Claude, Codex, Agy); fill = remaining in that agent's widest window
+on barsImage(styleName, dk)
+	set visibleAgents to my presentAgents()
+	set n to count of visibleAgents
+	set colored to my iconColored()
+	if styleName is "vbars" then
+		set img to current application's NSImage's alloc()'s initWithSize:{(6 * n + 1), 16}
+	else
+		set img to current application's NSImage's alloc()'s initWithSize:{20, 16}
+	end if
+	set topY to (16 + (5 * n - 2)) / 2 - 3 -- centres 1–3 horizontal bars
+	img's lockFocus()
+	repeat with i from 1 to n
+		set idx to my lowestIndex(item i of visibleAgents)
+		set v to -1
+		if idx > 0 then set v to |remaining| of item idx of usageRows
+		if styleName is "vbars" then
+			set bx to 1 + (i - 1) * 6
+			set trackRect to {{bx, 1}, {4, 14}}
+			set fh to 14 * v / 100
+			if v > 0 and fh < 1.5 then set fh to 1.5
+			set fillRect to {{bx, 1}, {4, fh}}
+			set rad to 1.5
+		else
+			set barY to topY - (i - 1) * 5
+			set trackRect to {{1, barY}, {18, 3}}
+			set fw to 18 * v / 100
+			if v > 0 and fw < 1.5 then set fw to 1.5
+			set fillRect to {{1, barY}, {fw, 3}}
+			set rad to 1.5
+		end if
+		if colored then
+			(my toneFor("track", dk))'s setFill()
+		else
+			(current application's NSColor's colorWithWhite:0 alpha:0.3)'s setFill()
+		end if
+		(current application's NSBezierPath's bezierPathWithRoundedRect:trackRect xRadius:rad yRadius:rad)'s fill()
+		if v > 0 then
+			if colored then
+				(my toneFor(my agentHue(item i of visibleAgents), dk))'s setFill()
+			else
+				(current application's NSColor's colorWithWhite:0 alpha:1)'s setFill()
+			end if
+			(current application's NSBezierPath's bezierPathWithRoundedRect:fillRect xRadius:rad yRadius:rad)'s fill()
+		end if
+	end repeat
+	img's unlockFocus()
+	img's setTemplate:(not colored) -- monochrome: the menu bar tints it like system icons
+	return img
+end barsImage
+
+-- "● 43%" or "● −8%" for the lowest representative value overall or for one agent.
+on percentTitle(styleName, dk)
+	set {idx, deltaValue} to my percentSelection(styleName, my paceDeltaEnabled())
+	set s to current application's NSMutableAttributedString's alloc()'s init()
+	set numFont to current application's NSFont's monospacedDigitSystemFontOfSize:12 weight:(current application's NSFontWeightSemibold)
+	set kFont to current application's NSFontAttributeName
+	set kColor to current application's NSForegroundColorAttributeName
+	set numAttrs to current application's NSMutableDictionary's dictionaryWithObject:numFont forKey:kFont
+	if idx = 0 then
+		set glyph to "◌"
+		set glyphColor to current application's NSColor's secondaryLabelColor()
+		set num to " –"
+	else
+		set r to item idx of usageRows
+		set stv to |state| of r
+		set glyph to "●"
+		set glyphColor to my toneFor(|key| of r, dk)
+		set colored to my iconColored()
+		if deltaValue is not missing value then
+			set num to " " & my deltaText(deltaValue)
+			-- tint on the rounded value so "0%" is never coloured as behind pace
+			if colored and (round deltaValue rounding as taught in school) < 0 then
+				set numTone to "warnT"
+				if (|remaining| of r) ≤ 5 then set numTone to "critT"
+				numAttrs's setObject:(my toneFor(numTone, dk)) forKey:kColor
+			end if
+		else
+			if stv is "warn" or stv is "crit" then
+				set glyph to "▲"
+				set glyphColor to my toneFor(stv, dk)
+			end if
+			set num to " " & my pctText(|remaining| of r)
+		end if
+		if not colored then set glyphColor to current application's NSColor's labelColor()
+	end if
+	set g to current application's NSAttributedString's alloc()'s initWithString:glyph attributes:(current application's NSDictionary's dictionaryWithObjects:{current application's NSFont's systemFontOfSize:10, glyphColor} forKeys:{kFont, kColor})
+	set n to current application's NSAttributedString's alloc()'s initWithString:num attributes:numAttrs
+	s's appendAttributedString:g
+	s's appendAttributedString:n
+	return s
+end percentTitle
+
+on barsTooltip()
+	set parts to {}
+	repeat with nm in my presentAgents()
+		set idx to my lowestIndex(contents of nm)
+		if idx > 0 then
+			set end of parts to (contents of nm) & " " & my pctText(|remaining| of item idx of usageRows) & " " & my tr("remaining")
+		else
+			set end of parts to (contents of nm) & " –"
+		end if
+	end repeat
+	set AppleScript's text item delimiters to " · "
+	set t to parts as text
+	set AppleScript's text item delimiters to ""
+	return t
+end barsTooltip
+
+on titleTooltip(styleName)
+	if (my supportsPaceDelta(styleName)) and (my paceDeltaEnabled()) then
+		set {idx, deltaValue} to my percentSelection(styleName, true)
+		if idx > 0 then
+			set r to item idx of usageRows
+			if deltaValue is not missing value then return (|agent| of r) & " " & my deltaDescription(deltaValue)
+			return (|agent| of r) & " " & my pctText(|remaining| of r) & " " & my tr("remaining")
+		end if
+	end if
+	return my barsTooltip()
+end titleTooltip
+
+on refreshTitle:sender
+	if statusItem is missing value then return
+	set styleName to my iconStyle()
+	set dk to my menuBarIsDark()
+	set btn to statusItem's button()
+	if styleName is "vbars" or styleName is "hbars" then
+		btn's setAttributedTitle:(current application's NSAttributedString's alloc()'s initWithString:"")
+		btn's setImage:(my barsImage(styleName, dk))
+		btn's setImagePosition:(current application's NSImageOnly)
+	else
+		btn's setImage:(missing value)
+		btn's setAttributedTitle:(my percentTitle(styleName, dk))
+	end if
+	btn's setToolTip:(my titleTooltip(styleName))
+end refreshTitle:
+
+on chooseStyle:sender
+	my setPref("iconStyle", (sender's representedObject()) as text)
+	my refreshTitle:(missing value)
+end chooseStyle:
+
+on toggleColor:sender
+	my setPref("iconColor", not (my iconColored()))
+	my refreshTitle:(missing value)
+end toggleColor:
+
+on togglePaceDelta:sender
+	if not (my supportsPaceDelta(my iconStyle())) then return
+	my setPref("paceDelta", not (my paceDeltaEnabled()))
+	my refreshTitle:(missing value)
+end togglePaceDelta:
+
+on chooseAgent:sender
+	my setPref("iconAgent", (sender's representedObject()) as text)
+	my setPref("iconStyle", "agent")
+	my refreshTitle:(missing value)
+end chooseAgent:
+
+on chooseLanguage:sender
+	my setPref("language", (sender's representedObject()) as text)
+	my refreshTitle:(missing value)
+end chooseLanguage:
+
+on addChoice(m, ttl, act, val, isOn)
+	set mi to current application's NSMenuItem's alloc()'s initWithTitle:ttl action:act keyEquivalent:""
+	mi's setTarget:me
+	mi's setRepresentedObject:val
+	if isOn then mi's setState:(current application's NSControlStateValueOn)
+	m's addItem:mi
+	return mi
+end addChoice
+
+on languageMenuItem()
+	set ttl to my tr("language")
+	set m to current application's NSMenu's alloc()'s initWithTitle:ttl
+	m's setAutoenablesItems:false
+	set chosen to my languageChoice()
+	repeat with choiceName in LANGUAGE_CHOICES
+		set choiceKey to contents of choiceName
+		my addChoice(m, my tr("language_" & choiceKey), "chooseLanguage:", choiceKey, choiceKey is chosen)
+	end repeat
+	set parentItem to current application's NSMenuItem's alloc()'s initWithTitle:ttl action:(missing value) keyEquivalent:""
+	parentItem's setSubmenu:m
+	return parentItem
+end languageMenuItem
+
+on iconMenuItem()
+	set styleName to my iconStyle()
+	set agentName to my iconAgent()
+	set ttl to my tr("icon")
+	set m to current application's NSMenu's alloc()'s initWithTitle:ttl
+	m's setAutoenablesItems:false
+	repeat with styleChoice in ICON_STYLES
+		set styleKey to contents of styleChoice
+		my addChoice(m, my tr(styleKey), "chooseStyle:", styleKey, styleKey is styleName)
+	end repeat
+	m's addItem:(current application's NSMenuItem's separatorItem())
+	set colorItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("color_icon")) action:"toggleColor:" keyEquivalent:""
+	colorItem's setTarget:me
+	if my iconColored() then colorItem's setState:(current application's NSControlStateValueOn)
+	m's addItem:colorItem
+	set paceItem to my addChoice(m, my tr("pace_delta"), "togglePaceDelta:", "paceDelta", my paceDeltaEnabled())
+	paceItem's setEnabled:(my supportsPaceDelta(styleName))
+	m's addItem:(current application's NSMenuItem's separatorItem())
+	set hdr to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("agent_to_show")) action:(missing value) keyEquivalent:""
+	hdr's setEnabled:false
+	m's addItem:hdr
+	repeat with nm in AGENTS
+		set mi to my addChoice(m, contents of nm, "chooseAgent:", contents of nm, (styleName is "agent") and ((contents of nm) is agentName))
+		if (contents of nm) is in absentAgents then
+			mi's setEnabled:false
+			mi's setState:(current application's NSControlStateValueOff)
+		end if
+	end repeat
+	set parentItem to current application's NSMenuItem's alloc()'s initWithTitle:ttl action:(missing value) keyEquivalent:""
+	parentItem's setSubmenu:m
+	return parentItem
+end iconMenuItem
+
+-- Preview of all icon styles, including the two pace variants (tools/preview.applescript).
+on renderIcons(outPath)
+	set canvasView to current application's NSView's alloc()'s initWithFrame:{{0, 0}, {440, 124}}
+	set rowY to 94
+	repeat with variant in {{true, false}, {true, true}, {false, false}, {false, true}}
+		set colorOverride to item 1 of variant
+		set dk to item 2 of variant
+		if dk then
+			set bg to my rgb({30, 30, 32}, 1)
+			set ap to current application's NSAppearance's appearanceNamed:(current application's NSAppearanceNameDarkAqua)
+		else
+			set bg to my rgb({236, 236, 238}, 1)
+			set ap to current application's NSAppearance's appearanceNamed:(current application's NSAppearanceNameAqua)
+		end if
+		set strip to my mkRect(canvasView, bg, 0, rowY - 4, 440, 28, 0)
+		set x to 12
+		repeat with iconVariant in {{"vbars", false}, {"hbars", false}, {"lowest", false}, {"agent", false}, {"lowest", true}, {"agent", true}}
+			set {styleName, paceDeltaOverride} to contents of iconVariant
+			if styleName is "vbars" or styleName is "hbars" then
+				set iv to current application's NSImageView's alloc()'s initWithFrame:{{x, rowY}, {22, 20}}
+				iv's setAppearance:ap
+				iv's setImage:(my barsImage(styleName, dk))
+				canvasView's addSubview:iv
+				set x to x + 60
+			else
+				set tf to current application's NSTextField's labelWithString:""
+				tf's setAppearance:ap
+				tf's setAttributedStringValue:(my percentTitle(styleName, dk))
+				tf's setFrame:{{x, rowY + 2}, {70, 17}}
+				canvasView's addSubview:tf
+				set x to x + 76
+			end if
+		end repeat
+		set rowY to rowY - 30
+	end repeat
+	set colorOverride to missing value
+	set paceDeltaOverride to missing value
+	return my writePNG(canvasView, outPath)
+end renderIcons
+
+-- ---------------------------------------------------------------- menu
+
+on setupItem:sender
+	set statusItem to current application's NSStatusBar's systemStatusBar()'s statusItemWithLength:(current application's NSVariableStatusItemLength)
+	statusItem's button()'s setTitle:"◌ –"
+	set theMenu to current application's NSMenu's alloc()'s init()
+	theMenu's setAutoenablesItems:false
+	theMenu's setDelegate:me
+	statusItem's setMenu:theMenu
+	my reloadIfChanged()
+	my buildMenu()
+end setupItem:
+
+on menuWillOpen:aMenu
+	set menuOpen to true
+	my reloadIfChanged()
+	if my fetchDue(my nowEpoch(), lastFetchStart, OPEN_COOLDOWN, false) then my startFetch()
+	my buildMenu()
+	-- idle does not run while the menu tracks; poll the cache in common modes instead
+	set openTimer to current application's NSTimer's timerWithTimeInterval:1 target:me selector:"pollWhileOpen:" userInfo:(missing value) repeats:true
+	current application's NSRunLoop's mainRunLoop()'s addTimer:openTimer forMode:(current application's NSRunLoopCommonModes)
+end menuWillOpen:
+
+on menuDidClose:aMenu
+	set menuOpen to false
+	if openTimer is not missing value then
+		openTimer's invalidate()
+		set openTimer to missing value
+	end if
+end menuDidClose:
+
+-- new data rebuilds the open menu inside reloadIfChanged; a timed-out fetch only clears the fetching status
+on pollWhileOpen:aTimer
+	my reloadIfChanged()
+	if my expireInFlight() and menuOpen then my buildMenu()
+end pollWhileOpen:
+
+on buildMenu()
+	set curDark to my isDark()
+	theMenu's removeAllItems()
+	set alignL to current application's NSTextAlignmentLeft
+	set alignR to current application's NSTextAlignmentRight
+	set sec to current application's NSColor's secondaryLabelColor()
+	set lab to current application's NSColor's labelColor()
+	set wSemi to current application's NSFontWeightSemibold
+	set wMed to current application's NSFontWeightMedium
+	set wReg to current application's NSFontWeightRegular
+	set innerW to W - padX * 2
+
+	if (count of usageRows) = 0 then
+		set v to my mkView(30)
+		my mkLabel(v, my tr("loading"), 13, wReg, sec, padX, 6, innerW, 18, alignL, false)
+		my addViewItem(v)
+	else
+		-- hero: absolute remaining among widest windows, overall or for the selected agent
+		set hero to my heroIndex()
+		set idx to item 1 of hero
+		if idx > 0 then
+			set r to item idx of usageRows
+			set stv to |state| of r
+			set v to my mkView(88)
+			my mkLabel(v, item 2 of hero, 11, wReg, sec, padX, 66, 150, 14, alignL, false)
+			if stv is "warn" or stv is "crit" then
+				set pillText to my tr(stv)
+				my mkLabel(v, pillText, 11, wSemi, my stateText(stv), W - padX - 150, 66, 150, 14, alignR, false)
+			end if
+			set big to my mkLabel(v, my pctText(|remaining| of r), 36, wSemi, my stateText(stv), padX - 2, 20, 140, 44, alignL, true)
+			big's sizeToFit()
+			set bw to my rectW(big's frame())
+			my mkLabel(v, my tr("remaining"), 13, wMed, sec, padX - 2 + bw + 2, 24, 40, 17, alignL, false)
+			-- small signed pace delta above the "left" label (only when the window has a pace)
+			set heroPace to -1
+			try
+				set heroPace to (|pace| of r) as real
+			end try
+			if heroPace ≥ 0 then
+				set heroDelta to (|remaining| of r) - heroPace
+				set deltaCol to sec
+				if (round heroDelta rounding as taught in school) < 0 then set deltaCol to my toneFor("warnT", curDark)
+				my mkLabel(v, my deltaText(heroDelta), 11, wSemi, deltaCol, padX - 2 + bw + 2, 40, 50, 14, alignL, true)
+			end if
+			set who to (|agent| of r)
+			if (|sub| of r) is not "" then set who to who & " " & (|sub| of r)
+			my mkRect(v, my tone(|key| of r), W - padX - 8, 47, 8, 8, 4)
+			my mkLabel(v, who & " · " & my windowText(|label| of r), 13, wMed, lab, padX + 100, 42, innerW - 100 - 12, 17, alignR, false)
+			my mkLabel(v, my resetText(r), 11, wReg, sec, padX + 100, 26, innerW - 100, 14, alignR, true)
+			my mkBar(v, padX, 8, innerW, 10, |remaining| of r, |pace| of r, |key| of r, stv)
+			my addViewItem(v)
+			theMenu's addItem:(current application's NSMenuItem's separatorItem())
+		end if
+
+		-- per-agent rows
+		set lastAgent to ""
+		set lastSub to ""
+		set groupGap to 12 -- extra space above every agent after the first
+		repeat with r in usageRows
+			set ag to (|agent| of r) as text
+			set sb to (|sub| of r) as text
+			if ag is not lastAgent then
+				if lastAgent is "" then
+					set v to my mkView(26)
+				else
+					set v to my mkView(26 + groupGap)
+					my mkRect(v, my tone("divider"), padX, 26 + groupGap / 2, innerW, 0.5, 0)
+				end if
+				my mkRect(v, my tone(|key| of r), padX, 9, 8, 8, 4)
+				my mkLabel(v, ag, 13, wSemi, lab, padX + 14, 4, 150, 17, alignL, false)
+				set ageLabel to my ageText(r)
+				if ageLabel is not "" then my mkLabel(v, "◷ " & ageLabel, 11, wReg, sec, W - padX - 150, 5, 150, 14, alignR, true)
+				my addViewItem(v)
+				set lastAgent to ag
+				set lastSub to ""
+			end if
+			if sb is not "" and sb is not lastSub then
+				set v to my mkView(20)
+				my mkLabel(v, sb, 11, wMed, sec, padX, 2, innerW, 14, alignL, false)
+				my addViewItem(v)
+				set lastSub to sb
+			end if
+			if (|state| of r) is "error" then
+				set v to my mkView(24)
+				my mkLabel(v, "▲ " & my errorText(r), 12, wReg, my tone("warnT"), padX, 4, innerW, 16, alignL, false)
+				my addViewItem(v)
+			else
+				set stv to |state| of r
+				set v to my mkView(38)
+				my mkLabel(v, my pctText(|remaining| of r), 15, wSemi, my stateText(stv), padX - 4, 6, 46, 20, alignR, true)
+				set cx to padX + 52
+				set cw to W - padX - cx
+				my mkLabel(v, my windowText(|label| of r), 12, wReg, lab, cx, 18, 80, 16, alignL, false)
+				my mkLabel(v, my resetText(r), 11, wReg, sec, cx + 80, 18, cw - 80, 14, alignR, true)
+				my mkBar(v, cx, 8, cw, 6, |remaining| of r, |pace| of r, |key| of r, stv)
+				my addViewItem(v)
+			end if
+		end repeat
+
+		-- legend
+		set v to my mkView(24)
+		my mkRect(v, my tone("tick"), padX, 7, 2, 10, 1)
+		my mkLabel(v, my tr("pace_legend"), 11, wReg, sec, padX + 8, 4, innerW - 8, 14, alignL, false)
+		my addViewItem(v)
+	end if
+
+	theMenu's addItem:(current application's NSMenuItem's separatorItem())
+	set footer to ""
+	if updatedEpoch > 0 then set footer to my tr("updated") & " " & my fmtDate(updatedEpoch, "update_time_format")
+	if fetchInFlight then
+		if footer is "" then
+			set footer to my tr("fetching")
+		else
+			set footer to footer & " · " & my tr("fetching")
+		end if
+	end if
+	if footer is not "" then
+		set infoItem to current application's NSMenuItem's alloc()'s initWithTitle:footer action:(missing value) keyEquivalent:""
+		infoItem's setEnabled:false
+		theMenu's addItem:infoItem
+	end if
+	theMenu's addItem:(my iconMenuItem())
+	theMenu's addItem:(my languageMenuItem())
+	set refreshItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("refresh")) action:"refreshNow:" keyEquivalent:"r"
+	refreshItem's setTarget:me
+	theMenu's addItem:refreshItem
+	set quitItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("quit")) action:"quitNow:" keyEquivalent:"q"
+	quitItem's setTarget:me
+	theMenu's addItem:quitItem
+end buildMenu
+
+-- preview helpers ----------------------------------------------------------
+
+on itemHeight(mi)
+	if mi's view() is not missing value then return my rectH(mi's view()'s frame())
+	if mi's isSeparatorItem() then return 11
+	return 22
+end itemHeight
+
+on writePNG(v, outPath)
+	set rep to v's bitmapImageRepForCachingDisplayInRect:(v's |bounds|())
+	v's cacheDisplayInRect:(v's |bounds|()) toBitmapImageRep:rep
+	set png to rep's representationUsingType:(current application's NSBitmapImageFileTypePNG) |properties|:(current application's NSDictionary's dictionary())
+	png's writeToFile:outPath atomically:true
+	return outPath
+end writePNG
+
+-- Preview (used by tools/preview.applescript): stack every menu view into one PNG.
+on renderPreview(outPath, dark)
+	set forceDark to dark
+	set lastStamp to 0
+	my reloadIfChanged()
+	set theMenu to current application's NSMenu's alloc()'s init()
+	my buildMenu()
+	set totalH to 12
+	repeat with mi in (theMenu's itemArray() as list)
+		set totalH to totalH + (my itemHeight(mi))
+	end repeat
+	set canvasView to current application's NSView's alloc()'s initWithFrame:{{0, 0}, {W, totalH}}
+	if dark then
+		canvasView's setAppearance:(current application's NSAppearance's appearanceNamed:(current application's NSAppearanceNameDarkAqua))
+		set bg to my rgb({43, 43, 45}, 1)
+	else
+		canvasView's setAppearance:(current application's NSAppearance's appearanceNamed:(current application's NSAppearanceNameAqua))
+		set bg to my rgb({245, 245, 246}, 1)
+	end if
+	my mkRect(canvasView, bg, 0, 0, W, totalH, 10)
+	set y to totalH - 6
+	repeat with mi in (theMenu's itemArray() as list)
+		set y to y - (my itemHeight(mi))
+		if mi's view() is not missing value then
+			set v to mi's view()
+			mi's setView:(missing value)
+			canvasView's addSubview:v
+			v's setFrameOrigin:{0, y}
+		else if mi's isSeparatorItem() then
+			my mkRect(canvasView, my tone("track"), 0, y + 5, W, 1, 0)
+		else
+			set itemTitle to (mi's title()) as text
+			set regWeight to current application's NSFontWeightRegular
+			set labelCol to current application's NSColor's labelColor()
+			set leftAlign to current application's NSTextAlignmentLeft
+			my mkLabel(canvasView, itemTitle, 13, regWeight, labelCol, padX, y + 2, W - padX * 2, 18, leftAlign, false)
+		end if
+	end repeat
+	return my writePNG(canvasView, outPath)
+end renderPreview
+
+on refreshNow:sender
+	my startFetch()
+	if menuOpen then my buildMenu()
+end refreshNow:
+
+on quitNow:sender
+	quit
+end quitNow:
