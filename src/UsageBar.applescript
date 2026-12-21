@@ -1,6 +1,7 @@
 use AppleScript version "2.4"
 use framework "Foundation"
 use framework "AppKit"
+use framework "CoreGraphics"
 use scripting additions
 
 -- UsageBar (direction A: number first).
@@ -14,14 +15,22 @@ property theMenu : missing value
 property usageRows : {} -- rows of installed agents only
 property absentAgents : {} -- agents whose CLI is not installed (hidden, greyed out in options)
 property updatedEpoch : 0
-property lastStamp : 0
+property lastCacheData : missing value
+property cacheReadFailed : false
+property CACHE_BYTE_LIMIT : 1048576
+property MAX_EPOCH : 253402300799 -- end of year 9999
+property ageLabels : {}
+property resetLabels : {}
+property footerItem : missing value
 property tickSeconds : 10
 property REFRESH_INTERVAL : 300 -- background refresh while nobody is looking
 property OPEN_COOLDOWN : 60 -- opening the menu fetches at once, at most this often
-property FETCH_TIMEOUT : 60 -- give up on the fetching state after this
+property FETCH_TIMEOUT : 60 -- switch the footer to a delay message after this
 property STALE_AFTER : 600
-property lastFetchStart : 0
+property lastFetchStart : missing value -- monotonic time of the last launch attempt
+property fetchTask : missing value
 property fetchInFlight : false
+property fetchIssue : ""
 property displayAsleep : false
 property screensaverOn : false
 property screenLocked : false
@@ -40,6 +49,11 @@ property colorOverride : missing value -- preview/tests only: true/false overrid
 property paceDeltaOverride : missing value -- preview/tests only: overrides the paceDelta pref
 property languageOverride : missing value -- preview/tests only: overrides the language pref
 property forceDark : missing value -- preview only: true/false overrides the system appearance
+property cachePathOverride : missing value -- tests only
+property nowOverride : missing value -- tests only
+property uptimeOverride : missing value -- tests only
+property fetchLauncherOverride : missing value -- tests only
+property startupStateOverride : missing value -- tests only: {session dictionary, display asleep}
 
 -- Strings in English and Korean, in that order.
 property localizedStrings : {¬
@@ -50,9 +64,11 @@ property localizedStrings : {¬
 	|minute_unit|:{"m", "분"}, ¬
 	|ago|:{"ago", "전"}, ¬
 	|reset_date_format|:{"MMM d, HH:mm", "MM/dd HH:mm"}, ¬
+	|reset_year_format|:{"MMM d, yyyy, HH:mm", "yyyy/MM/dd HH:mm"}, ¬
 	|update_time_format|:{"HH:mm", "HH:mm"}, ¬
 	|reset_unknown|:{"Reset time unknown", "리셋 시간 알 수 없음"}, ¬
 	|reset_expired|:{"Reset · awaiting update", "리셋됨 · 갱신 대기"}, ¬
+	|age_unknown|:{"Snapshot age unknown", "스냅샷 경과 시간 알 수 없음"}, ¬
 	|warn|:{"▲ Running low", "▲ 여유 적음"}, ¬
 	|crit|:{"▲ Almost out", "▲ 거의 소진"}, ¬
 	|tightest_limit|:{"Tightest limit", "가장 빠듯한 한도"}, ¬
@@ -89,46 +105,90 @@ property localizedStrings : {¬
 	|read_failed|:{"Couldn’t read data", "데이터를 읽을 수 없음"}, ¬
 	|invalid_usage|:{"Couldn’t read usage", "사용량을 읽을 수 없음"}, ¬
 	|invalid_reset|:{"Couldn’t read reset time", "리셋 시간을 읽을 수 없음"}, ¬
-	|invalid_window|:{"Couldn’t read usage window", "사용량 기간을 읽을 수 없음"}}
+	|invalid_window|:{"Couldn’t read usage window", "사용량 기간을 읽을 수 없음"}} & {¬
+	|no_supported_cli|:{"No supported CLI installed", "설치된 지원 CLI가 없습니다"}, ¬
+	|cache_read_failed|:{"Couldn’t read usage cache", "사용량 캐시를 읽을 수 없음"}, ¬
+	|cache_stale|:{"Usage cache is stale", "사용량 캐시가 오래됨"}, ¬
+	|cache_time_unknown|:{"Cache age unknown", "캐시 경과 시간 알 수 없음"}, ¬
+	|fetch_launch_failed|:{"Couldn’t start usage refresh", "사용량 조회를 시작할 수 없음"}, ¬
+	|fetch_failed|:{"Usage refresh failed", "사용량 조회 실패"}, ¬
+	|fetch_slow|:{"Usage refresh is taking longer than expected", "사용량 조회 지연 중"}}
 
 on run
 	my performSelectorOnMainThread:"setupItem:" withObject:(missing value) waitUntilDone:true
-	my registerObservers()
-	my startFetch()
+	my startMonitoring()
 end run
 
 on idle
-	my reloadIfChanged()
-	my expireInFlight()
-	if my fetchDue(my nowEpoch(), lastFetchStart, REFRESH_INTERVAL, my isSuppressed()) then my startFetch()
+	my serviceRefresh()
 	return tickSeconds
 end idle
 
 -- ---------------------------------------------------------------- refresh policy
 
 on nowEpoch()
+	if nowOverride is not missing value then return nowOverride
 	return (current application's NSDate's |date|()'s timeIntervalSince1970()) as real
 end nowEpoch
 
+on monotonicTime()
+	if uptimeOverride is not missing value then return uptimeOverride
+	return (current application's NSProcessInfo's processInfo()'s systemUptime()) as real
+end monotonicTime
+
+on startMonitoring()
+	my registerObservers()
+	my startScheduledFetch(REFRESH_INTERVAL, my isSuppressed())
+end startMonitoring
+
+on serviceRefresh()
+	set fetchChanged to my pollFetch()
+	set cacheChanged to my reloadIfChanged()
+	if my startScheduledFetch(REFRESH_INTERVAL, my isSuppressed()) then set fetchChanged to true
+	if menuOpen then
+		if cacheChanged or fetchChanged then
+			my buildMenu()
+		else
+			my updateMenuTiming()
+		end if
+	end if
+end serviceRefresh
+
 -- pure decision, unit-tested: due when not suppressed and the interval has passed
-on fetchDue(nowE, lastStart, interval, suppressed)
+on fetchDue(uptime, lastStart, interval, suppressed)
 	if suppressed then return false
-	return (nowE - lastStart) ≥ interval
+	if lastStart is missing value then return true
+	return (uptime - lastStart) ≥ interval
 end fetchDue
+
+on startScheduledFetch(interval, suppressed)
+	if not my fetchDue(my monotonicTime(), lastFetchStart, interval, suppressed) then return false
+	return my startFetch()
+end startScheduledFetch
 
 -- Suppress background refresh while the display, screen or session is inactive.
 on isSuppressed()
 	return displayAsleep or screensaverOn or screenLocked or sessionInactive
 end isSuppressed
 
--- returns true when it just gave up on a fetch
-on expireInFlight()
-	if fetchInFlight and ((my nowEpoch()) - lastFetchStart > FETCH_TIMEOUT) then
+on pollFetch()
+	if fetchTask is missing value then return false
+	-- Only the task we launched can complete this request. Cache writes are independent.
+	if not ((fetchTask's isRunning()) as boolean) then
+		set exitStatus to (fetchTask's terminationStatus()) as integer
+		set fetchTask to missing value
 		set fetchInFlight to false
+		set fetchIssue to ""
+		if exitStatus is not 0 then set fetchIssue to "fetch_failed"
+		return true
+	end if
+	if fetchInFlight and ((my monotonicTime()) - lastFetchStart ≥ FETCH_TIMEOUT) then
+		set fetchInFlight to false
+		set fetchIssue to "fetch_slow"
 		return true
 	end if
 	return false
-end expireInFlight
+end pollFetch
 
 on registerObservers()
 	set wsnc to current application's NSWorkspace's sharedWorkspace()'s notificationCenter()
@@ -141,6 +201,21 @@ on registerObservers()
 	dnc's addObserver:me selector:"saverStopped:" |name|:"com.apple.screensaver.didstop" object:(missing value)
 	dnc's addObserver:me selector:"lockedOn:" |name|:"com.apple.screenIsLocked" object:(missing value)
 	dnc's addObserver:me selector:"lockedOff:" |name|:"com.apple.screenIsUnlocked" object:(missing value)
+	if startupStateOverride is missing value then
+		set sessionDict to current application's CGSessionCopyCurrentDictionary()
+		set displayID to current application's CGMainDisplayID()
+		set displayAsleep to displayID is not 0 and ((current application's CGDisplayIsAsleep(displayID)) as integer) > 0
+	else
+		set {sessionDict, displayAsleep} to startupStateOverride
+	end if
+	set sessionInactive to true
+	set screenLocked to false
+	if sessionDict is not missing value then
+		set onConsole to sessionDict's objectForKey:(current application's kCGSessionOnConsoleKey)
+		if onConsole is not missing value then set sessionInactive to not ((onConsole's boolValue()) as boolean)
+		set lockedFlag to sessionDict's objectForKey:"CGSSessionScreenIsLocked"
+		if lockedFlag is not missing value then set screenLocked to (lockedFlag's boolValue()) as boolean
+	end if
 end registerObservers
 
 on displaySlept:aNote
@@ -183,36 +258,124 @@ end quit
 -- ---------------------------------------------------------------- data
 
 on cachePath()
+	if cachePathOverride is not missing value then return cachePathOverride
 	return (POSIX path of (path to home folder)) & "Library/Caches/UsageBar/usage.json"
 end cachePath
 
 on startFetch()
-	set lastFetchStart to my nowEpoch()
-	set fetchInFlight to true
-	set fetcher to (POSIX path of (path to me)) & "Contents/Resources/fetch.scpt"
-	do shell script "/usr/bin/osascript " & quoted form of fetcher & " >/dev/null 2>&1 &"
+	if fetchTask is not missing value then return false
+	set lastFetchStart to my monotonicTime()
+	set fetchIssue to ""
+	try
+		if fetchLauncherOverride is missing value then
+			set fetcher to current application's NSBundle's mainBundle()'s pathForResource:"fetch" ofType:"scpt"
+			if fetcher is missing value then error "Collector is missing"
+			set fm to current application's NSFileManager's defaultManager()
+			if not ((fm's isReadableFileAtPath:fetcher) as boolean) then error "Collector is missing or unreadable"
+			set fetchTask to my launchFetchTask("/usr/bin/osascript", {fetcher})
+		else
+			set fetchTask to fetchLauncherOverride's launchFetch()
+		end if
+		if fetchTask is missing value then error "Collector launch failed"
+		set fetchInFlight to true
+	on error
+		set fetchIssue to "fetch_launch_failed"
+	end try
+	return true
 end startFetch
+
+on launchFetchTask(executablePath, taskArguments)
+	set workerTask to current application's NSTask's alloc()'s init()
+	workerTask's setExecutableURL:(current application's NSURL's fileURLWithPath:executablePath)
+	workerTask's setArguments:taskArguments
+	set nullHandle to current application's NSFileHandle's fileHandleWithNullDevice()
+	workerTask's setStandardInput:nullHandle
+	workerTask's setStandardOutput:nullHandle
+	workerTask's setStandardError:nullHandle
+	if not ((workerTask's launchAndReturnError:(missing value)) as boolean) then error "Could not launch collector"
+	return workerTask
+end launchFetchTask
 
 on reloadIfChanged()
 	set p to my cachePath()
 	set fm to current application's NSFileManager's defaultManager()
-	set attrs to fm's attributesOfItemAtPath:p |error|:(missing value)
-	if attrs is missing value then return
-	set stamp to (attrs's fileModificationDate()'s timeIntervalSince1970()) as real
-	if stamp = lastStamp then return
-	set rawJSON to current application's NSData's dataWithContentsOfFile:p
-	if rawJSON is missing value then return
-	set parsed to current application's NSJSONSerialization's JSONObjectWithData:rawJSON options:0 |error|:(missing value)
-	if parsed is missing value then return
-	set lastStamp to stamp
-	set split to my splitRows((parsed's objectForKey:"rows") as list)
-	set usageRows to item 1 of split
-	set absentAgents to item 2 of split
-	set updatedEpoch to (parsed's objectForKey:"updated") as real
-	set fetchInFlight to false
-	my performSelectorOnMainThread:"refreshTitle:" withObject:(missing value) waitUntilDone:true
-	if menuOpen then my buildMenu()
+	try
+		set attrs to fm's attributesOfItemAtPath:p |error|:(missing value)
+		if attrs is missing value then error "Missing cache file"
+		if (attrs's fileType() as text) is not (current application's NSFileTypeRegular as text) then error "Invalid cache file"
+		if (attrs's fileSize() as real) > CACHE_BYTE_LIMIT then error "Usage cache is too large"
+		set cacheHandle to current application's NSFileHandle's fileHandleForReadingAtPath:p
+		if cacheHandle is missing value then error "Unreadable cache file"
+		try
+			set rawJSON to cacheHandle's readDataOfLength:(CACHE_BYTE_LIMIT + 1)
+		on error readMessage number readNumber
+			cacheHandle's closeFile()
+			error readMessage number readNumber
+		end try
+		cacheHandle's closeFile()
+		if (rawJSON's |length|() as integer) > CACHE_BYTE_LIMIT then error "Usage cache is too large"
+		-- Compare bounded bytes so even same-size, same-mtime rewrites are observed.
+		if lastCacheData is not missing value and ((rawJSON's isEqualToData:lastCacheData) as boolean) then
+			set changed to cacheReadFailed
+			set cacheReadFailed to false
+			return changed
+		end if
+		set parsed to current application's NSJSONSerialization's JSONObjectWithData:rawJSON options:0 |error|:(missing value)
+		set {nextRows, nextAbsent, nextUpdated} to my validatedCache(parsed)
+	on error
+		set changed to not cacheReadFailed
+		set cacheReadFailed to true
+		return changed
+	end try
+	set usageRows to nextRows
+	set absentAgents to nextAbsent
+	set updatedEpoch to nextUpdated
+	set lastCacheData to rawJSON
+	set cacheReadFailed to false
+	if statusItem is not missing value then my performSelectorOnMainThread:"refreshTitle:" withObject:(missing value) waitUntilDone:true
+	return true
 end reloadIfChanged
+
+on validatedCache(parsed)
+	if parsed is missing value then error "Unreadable cache JSON"
+	if not ((parsed's isKindOfClass:(current application's NSDictionary)) as boolean) then error "Invalid cache root"
+	set rowArray to parsed's objectForKey:"rows"
+	if rowArray is missing value then error "Missing cache rows"
+	if not ((rowArray's isKindOfClass:(current application's NSArray)) as boolean) then error "Invalid cache rows"
+	-- The array bridge preserves the distinction between JSON booleans and numbers.
+	set decoded to item 1 of ((current application's NSArray's arrayWithObject:parsed) as list)
+	set cacheEpoch to |updated| of decoded
+	-- Keep timestamps within the four-digit-year range of the date formatter.
+	my validateNumber(cacheEpoch, 0, MAX_EPOCH)
+	if cacheEpoch is 0 then error "Invalid cache update time"
+	set normalized to {}
+	repeat with entry in (|rows| of decoded)
+		if class of (contents of entry) is not record then error "Invalid cache row"
+		set r to (contents of entry) & {|pace|:-1, |reset|:0, |reset_expired|:false, |age|:-1, |error|:"", |error_detail|:"", |absent|:false}
+		repeat with fieldValue in {|group| of r, |agent| of r, |key| of r, |sub| of r, |label| of r, |state| of r, |error| of r, |error_detail| of r}
+			if class of (contents of fieldValue) is not text then error "Invalid cache row text"
+		end repeat
+		if class of (|absent| of r) is not boolean or class of (|reset_expired| of r) is not boolean then error "Invalid cache row flag"
+		repeat with pct in {|used| of r, |remaining| of r, |pace| of r}
+			my validateNumber(contents of pct, -1, 100)
+		end repeat
+		if not my numberInRange(|age| of r, 0, cacheEpoch) then set r to {|age|:-1} & r
+		if not my numberInRange(|reset| of r, 0, MAX_EPOCH) or |reset| of r is 0 then set r to {|reset|:0, |reset_expired|:false, |pace|:-1} & r
+		set end of normalized to r
+	end repeat
+	set {nextRows, nextAbsent} to my splitRows(normalized)
+	return {nextRows, nextAbsent, cacheEpoch}
+end validatedCache
+
+on validateNumber(numberValue, minValue, maxValue)
+	if not my numberInRange(numberValue, minValue, maxValue) then error "Invalid cache number"
+end validateNumber
+
+on numberInRange(numberValue, minValue, maxValue)
+	set valueClass to class of numberValue
+	if valueClass is not integer and valueClass is not real then return false
+	return numberValue ≥ minValue and numberValue ≤ maxValue
+end numberInRange
 
 -- {rows of installed agents, names of agents that are not installed}
 on splitRows(allRows)
@@ -279,10 +442,10 @@ end fmtDate
 
 on durationText(secs)
 	if secs < 0 then set secs to 0
+	if secs ≥ 86400 then return ((secs div 86400) as text) & my tr("day_unit") & " " & (((secs mod 86400) div 3600) as text) & my tr("hour_unit")
 	set totalMin to (secs div 60) as integer
 	set hh to totalMin div 60
 	set mm to (totalMin mod 60) as text
-	if hh ≥ 24 then return ((hh div 24) as text) & my tr("day_unit") & " " & ((hh mod 24) as text) & my tr("hour_unit")
 	if hh > 0 then
 		if (count of mm) < 2 then set mm to "0" & mm
 		return (hh as text) & my tr("hour_unit") & " " & mm & my tr("minute_unit")
@@ -297,24 +460,46 @@ on windowText(lbl)
 end windowText
 
 on resetText(rowRec)
-	set resetE to |reset| of rowRec
-	set secsLeft to resetE - updatedEpoch
-	-- Old caches have a reset epoch but no reset_expired flag.
-	set resetExpired to resetE is not 0 and secsLeft ≤ 0
+	set resetE to 0
+	try
+		set resetE to |reset| of rowRec
+	end try
+	if not my numberInRange(resetE, 0, MAX_EPOCH) or resetE is 0 then return my tr("reset_unknown")
+	set wallNow to my nowEpoch()
+	if not my numberInRange(wallNow, 0, MAX_EPOCH) then return my tr("reset_unknown")
+	set secsLeft to resetE - wallNow
+	set resetExpired to false
 	try
 		set resetExpired to |reset_expired| of rowRec
 	end try
-	if resetExpired or (resetE is not 0 and secsLeft ≤ 0) then return my tr("reset_expired")
-	if resetE = 0 then return my tr("reset_unknown")
+	if resetExpired or secsLeft ≤ 0 then return my tr("reset_expired")
 	if secsLeft < 86400 then return "↻ " & my durationText(secsLeft)
-	return "↻ " & my fmtDate(resetE, "reset_date_format")
+	set formatKey to "reset_date_format"
+	if secsLeft ≥ 31536000 then set formatKey to "reset_year_format"
+	set dateLabel to my fmtDate(resetE, formatKey)
+	if dateLabel is "" then return my tr("reset_unknown")
+	return "↻ " & dateLabel
 end resetText
+
+on cacheAge()
+	set wallNow to my nowEpoch()
+	if not my numberInRange(wallNow, updatedEpoch, MAX_EPOCH) then return missing value
+	if updatedEpoch is 0 then return 0
+	return wallNow - updatedEpoch
+end cacheAge
 
 on ageText(rowRec)
 	set snapshotAge to -1
 	try
+		if |state| of rowRec is "error" then return ""
+	end try
+	try
 		set snapshotAge to |age| of rowRec
 	end try
+	if not my numberInRange(snapshotAge, 0, MAX_EPOCH) then return my tr("age_unknown")
+	set cacheElapsed to my cacheAge()
+	if cacheElapsed is missing value then return my tr("age_unknown")
+	set snapshotAge to snapshotAge + cacheElapsed
 	if snapshotAge ≤ STALE_AFTER then return ""
 	return my durationText(snapshotAge) & " " & my tr("ago")
 end ageText
@@ -509,7 +694,11 @@ on iconColored()
 	if colorOverride is not missing value then return colorOverride
 	set v to current application's NSUserDefaults's standardUserDefaults()'s objectForKey:"iconColor"
 	if v is missing value then return true
-	return v as boolean
+	try
+		return v as boolean
+	on error
+		return true
+	end try
 end iconColored
 
 on setPref(k, v)
@@ -932,8 +1121,9 @@ end setupItem:
 
 on menuWillOpen:aMenu
 	set menuOpen to true
+	my pollFetch()
 	my reloadIfChanged()
-	if my fetchDue(my nowEpoch(), lastFetchStart, OPEN_COOLDOWN, false) then my startFetch()
+	my startScheduledFetch(OPEN_COOLDOWN, false)
 	my buildMenu()
 	-- idle does not run while the menu tracks; poll the cache in common modes instead
 	set openTimer to current application's NSTimer's timerWithTimeInterval:1 target:me selector:"pollWhileOpen:" userInfo:(missing value) repeats:true
@@ -948,15 +1138,16 @@ on menuDidClose:aMenu
 	end if
 end menuDidClose:
 
--- new data rebuilds the open menu inside reloadIfChanged; a timed-out fetch only clears the fetching status
 on pollWhileOpen:aTimer
-	my reloadIfChanged()
-	if my expireInFlight() and menuOpen then my buildMenu()
+	if menuOpen then my serviceRefresh()
 end pollWhileOpen:
 
 on buildMenu()
 	set curDark to my isDark()
 	theMenu's removeAllItems()
+	set ageLabels to {}
+	set resetLabels to {}
+	set footerItem to missing value
 	set alignL to current application's NSTextAlignmentLeft
 	set alignR to current application's NSTextAlignmentRight
 	set sec to current application's NSColor's secondaryLabelColor()
@@ -968,7 +1159,12 @@ on buildMenu()
 
 	if (count of usageRows) = 0 then
 		set v to my mkView(30)
-		my mkLabel(v, my tr("loading"), 13, wReg, sec, padX, 6, innerW, 18, alignL, false)
+		set emptyKey to "loading"
+		if updatedEpoch > 0 then
+			set emptyKey to "no_data"
+			if my presentAgents() is {} then set emptyKey to "no_supported_cli"
+		end if
+		my mkLabel(v, my tr(emptyKey), 13, wReg, sec, padX, 6, innerW, 18, alignL, false)
 		my addViewItem(v)
 	else
 		-- hero: absolute remaining among widest windows, overall or for the selected agent
@@ -1002,7 +1198,8 @@ on buildMenu()
 			if (|sub| of r) is not "" then set who to who & " " & (|sub| of r)
 			my mkRect(v, my tone(|key| of r), W - padX - 8, 47, 8, 8, 4)
 			my mkLabel(v, who & " · " & my windowText(|label| of r), 13, wMed, lab, padX + 100, 42, innerW - 100 - 12, 17, alignR, false)
-			my mkLabel(v, my resetText(r), 11, wReg, sec, padX + 100, 26, innerW - 100, 14, alignR, true)
+			set tf to my mkLabel(v, "", 11, wReg, sec, padX + 100, 26, innerW - 100, 14, alignR, true)
+			set end of resetLabels to {tf, r}
 			my mkBar(v, padX, 8, innerW, 10, |remaining| of r, |pace| of r, |key| of r, stv)
 			my addViewItem(v)
 			theMenu's addItem:(current application's NSMenuItem's separatorItem())
@@ -1024,8 +1221,8 @@ on buildMenu()
 				end if
 				my mkRect(v, my tone(|key| of r), padX, 9, 8, 8, 4)
 				my mkLabel(v, ag, 13, wSemi, lab, padX + 14, 4, 150, 17, alignL, false)
-				set ageLabel to my ageText(r)
-				if ageLabel is not "" then my mkLabel(v, "◷ " & ageLabel, 11, wReg, sec, W - padX - 150, 5, 150, 14, alignR, true)
+				set tf to my mkLabel(v, "", 11, wReg, sec, W - padX - 150, 5, 150, 14, alignR, true)
+				set end of ageLabels to {tf, contents of r}
 				my addViewItem(v)
 				set lastAgent to ag
 				set lastSub to ""
@@ -1038,7 +1235,10 @@ on buildMenu()
 			end if
 			if (|state| of r) is "error" then
 				set v to my mkView(24)
-				my mkLabel(v, "▲ " & my errorText(r), 12, wReg, my tone("warnT"), padX, 4, innerW, 16, alignL, false)
+				set errorLabel to my errorText(r)
+				set lbl to my windowText(|label| of r)
+				if lbl is not "" then set errorLabel to lbl & " · " & errorLabel
+				my mkLabel(v, "▲ " & errorLabel, 12, wReg, my tone("warnT"), padX, 4, innerW, 16, alignL, false)
 				my addViewItem(v)
 			else
 				set stv to |state| of r
@@ -1047,7 +1247,8 @@ on buildMenu()
 				set cx to padX + 52
 				set cw to W - padX - cx
 				my mkLabel(v, my windowText(|label| of r), 12, wReg, lab, cx, 18, 80, 16, alignL, false)
-				my mkLabel(v, my resetText(r), 11, wReg, sec, cx + 80, 18, cw - 80, 14, alignR, true)
+				set tf to my mkLabel(v, "", 11, wReg, sec, cx + 80, 18, cw - 80, 14, alignR, true)
+				set end of resetLabels to {tf, contents of r}
 				my mkBar(v, cx, 8, cw, 6, |remaining| of r, |pace| of r, |key| of r, stv)
 				my addViewItem(v)
 			end if
@@ -1061,20 +1262,12 @@ on buildMenu()
 	end if
 
 	theMenu's addItem:(current application's NSMenuItem's separatorItem())
-	set footer to ""
-	if updatedEpoch > 0 then set footer to my tr("updated") & " " & my fmtDate(updatedEpoch, "update_time_format")
-	if fetchInFlight then
-		if footer is "" then
-			set footer to my tr("fetching")
-		else
-			set footer to footer & " · " & my tr("fetching")
-		end if
+	if updatedEpoch > 0 or cacheReadFailed or fetchInFlight or fetchIssue is not "" then
+		set footerItem to current application's NSMenuItem's alloc()'s initWithTitle:"" action:(missing value) keyEquivalent:""
+		footerItem's setEnabled:false
+		theMenu's addItem:footerItem
 	end if
-	if footer is not "" then
-		set infoItem to current application's NSMenuItem's alloc()'s initWithTitle:footer action:(missing value) keyEquivalent:""
-		infoItem's setEnabled:false
-		theMenu's addItem:infoItem
-	end if
+	my updateMenuTiming()
 	theMenu's addItem:(my iconMenuItem())
 	theMenu's addItem:(my languageMenuItem())
 	set refreshItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("refresh")) action:"refreshNow:" keyEquivalent:"r"
@@ -1084,6 +1277,38 @@ on buildMenu()
 	quitItem's setTarget:me
 	theMenu's addItem:quitItem
 end buildMenu
+
+on updateMenuTiming()
+	repeat with pair in resetLabels
+		set {tf, r} to contents of pair
+		set resetLabel to my resetText(r)
+		if (tf's stringValue() as text) is not resetLabel then tf's setStringValue:resetLabel
+	end repeat
+	repeat with pair in ageLabels
+		set {tf, r} to contents of pair
+		set ageLabel to my ageText(r)
+		if ageLabel is not "" then set ageLabel to "◷ " & ageLabel
+		if (tf's stringValue() as text) is not ageLabel then tf's setStringValue:ageLabel
+	end repeat
+	if footerItem is not missing value then
+		set footerParts to {}
+		if updatedEpoch > 0 then set end of footerParts to my tr("updated") & " " & my fmtDate(updatedEpoch, "update_time_format")
+		if cacheReadFailed then
+			set end of footerParts to my tr("cache_read_failed")
+		else if updatedEpoch > 0 then
+			set cacheElapsed to my cacheAge()
+			if cacheElapsed is missing value then
+				set end of footerParts to my tr("cache_time_unknown")
+			else if cacheElapsed > STALE_AFTER then
+				set end of footerParts to my tr("cache_stale")
+			end if
+		end if
+		if fetchInFlight then set end of footerParts to my tr("fetching")
+		if fetchIssue is not "" then set end of footerParts to my tr(fetchIssue)
+		set footerText to ((current application's NSArray's arrayWithArray:footerParts)'s componentsJoinedByString:" · ") as text
+		if (footerItem's title() as text) is not footerText then footerItem's setTitle:footerText
+	end if
+end updateMenuTiming
 
 -- preview helpers ----------------------------------------------------------
 
@@ -1104,7 +1329,7 @@ end writePNG
 -- Preview (used by tools/preview.applescript): stack every menu view into one PNG.
 on renderPreview(outPath, dark)
 	set forceDark to dark
-	set lastStamp to 0
+	set lastCacheData to missing value
 	my reloadIfChanged()
 	set theMenu to current application's NSMenu's alloc()'s init()
 	my buildMenu()
@@ -1143,7 +1368,9 @@ on renderPreview(outPath, dark)
 end renderPreview
 
 on refreshNow:sender
+	my pollFetch()
 	my startFetch()
+	my reloadIfChanged()
 	if menuOpen then my buildMenu()
 end refreshNow:
 

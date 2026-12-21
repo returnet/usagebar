@@ -13,6 +13,272 @@ on check(nm, actual, expected)
 	end if
 end check
 
+on writeCache(cacheFile, jsonText, stamp)
+	my writeCacheFile(cacheFile, jsonText, stamp, true)
+end writeCache
+
+on writeCacheFile(cacheFile, jsonText, stamp, atomicWrite)
+	set jsonString to current application's NSString's stringWithString:jsonText
+	set wrote to jsonString's writeToFile:cacheFile atomically:atomicWrite encoding:(current application's NSUTF8StringEncoding) |error|:(missing value)
+	if not (wrote as boolean) then error "Could not write test cache"
+	set modDate to current application's NSDate's dateWithTimeIntervalSince1970:stamp
+	set attrs to current application's NSDictionary's dictionaryWithObject:modDate forKey:(current application's NSFileModificationDate)
+	set changed to current application's NSFileManager's defaultManager()'s setAttributes:attrs ofItemAtPath:cacheFile |error|:(missing value)
+	if not (changed as boolean) then error "Could not set test cache modification time"
+end writeCache
+
+on menuText(ui)
+	set labels to {}
+	repeat with mi in ((ui's theMenu)'s itemArray() as list)
+		set end of labels to (mi's title()) as text
+		set v to mi's view()
+		if v is not missing value then
+			repeat with childView in (v's subviews() as list)
+				if (childView's isKindOfClass:(current application's NSTextField)) as boolean then set end of labels to (childView's stringValue()) as text
+			end repeat
+		end if
+	end repeat
+	set textArray to current application's NSArray's arrayWithArray:labels
+	return (textArray's componentsJoinedByString:linefeed) as text
+end menuText
+
+on cacheTests(ui)
+	set fm to current application's NSFileManager's defaultManager()
+	set tempDir to (current application's NSTemporaryDirectory() as text) & "usagebar-ui-" & (current application's NSUUID's UUID()'s UUIDString() as text)
+	if not ((fm's createDirectoryAtPath:tempDir withIntermediateDirectories:false attributes:(missing value) |error|:(missing value)) as boolean) then error "Could not create test cache directory"
+	set defaultsObj to current application's NSUserDefaults's standardUserDefaults()
+	set domainName to current application's NSArgumentDomain
+	set originalArgs to defaultsObj's volatileDomainForName:domainName
+	try
+		set badArgs to originalArgs's mutableCopy()
+		badArgs's setObject:"invalid colour preference" forKey:"iconColor"
+		defaultsObj's removeVolatileDomainForName:domainName
+		defaultsObj's setVolatileDomain:badArgs forName:domainName
+		my runCacheTests(ui, tempDir, fm)
+	on error errMessage number errNumber
+		my cleanCacheTests(ui, fm, tempDir, defaultsObj, domainName, originalArgs)
+		error errMessage number errNumber
+	end try
+	my cleanCacheTests(ui, fm, tempDir, defaultsObj, domainName, originalArgs)
+end cacheTests
+
+on cleanCacheTests(ui, fm, tempDir, defaultsObj, domainName, originalArgs)
+	ui's menuDidClose:(missing value)
+	set runningWorker to ui's fetchTask
+	if runningWorker is not missing value then
+		if (runningWorker's isRunning()) as boolean then runningWorker's terminate()
+		runningWorker's waitUntilExit()
+	end if
+	fm's removeItemAtPath:tempDir |error|:(missing value)
+	defaultsObj's removeVolatileDomainForName:domainName
+	defaultsObj's setVolatileDomain:originalArgs forName:domainName
+end cleanCacheTests
+
+on runCacheTests(ui, tempDir, fm)
+	set cacheFile to tempDir & "/usage.json"
+	set workerPath to tempDir & "/worker"
+	set gateFile to tempDir & "/gate"
+	set workerSource to current application's NSString's stringWithString:("#!/bin/sh" & linefeed & "while [ ! -f \"$1\" ]; do /bin/sleep 0.02; done" & linefeed & "exit \"$2\"" & linefeed)
+	if not ((workerSource's writeToFile:workerPath atomically:true encoding:(current application's NSUTF8StringEncoding) |error|:(missing value)) as boolean) then error "Could not write test worker"
+	set executableAttrs to current application's NSDictionary's dictionaryWithObject:493 forKey:(current application's NSFilePosixPermissions)
+	if not ((fm's setAttributes:executableAttrs ofItemAtPath:workerPath |error|:(missing value)) as boolean) then error "Could not make test worker executable"
+	script worker
+		property launches : 0
+		property executablePath : missing value
+		property taskArguments : {}
+		property targetUI : missing value
+		on launchFetch()
+			set launches to launches + 1
+			return targetUI's launchFetchTask(executablePath, taskArguments)
+		end launchFetch
+	end script
+	set worker's executablePath to workerPath
+	set worker's taskArguments to {gateFile, "0"}
+	set worker's targetUI to ui
+	set ui's fetchLauncherOverride to worker
+	set ui's cachePathOverride to cacheFile
+	set ui's forceDark to false
+	set ui's languageOverride to "en"
+	set ui's styleOverride to "lowest"
+	set ui's paceDeltaOverride to true
+	set ui's nowOverride to 1010
+	set ui's uptimeOverride to 1010
+	set ui's theMenu to current application's NSMenu's alloc()'s init()
+
+	set inactiveSession to current application's NSDictionary's dictionaryWithDictionary:{|kCGSSessionOnConsoleKey|:false, |CGSSessionScreenIsLocked|:true}
+	set ui's startupStateOverride to {inactiveSession, true}
+	ui's startMonitoring()
+	my check("startup suppresses its first fetch in an inactive, sleeping, locked session", {ui's sessionInactive, ui's displayAsleep, ui's screenLocked, worker's launches}, {true, true, true, 0})
+	ui's displayWoke:(missing value)
+	ui's lockedOff:(missing value)
+	my check("wake and unlock keep the inactive session suppressed", ui's isSuppressed(), true)
+	ui's sessionActivated:(missing value)
+	my check("activation restores scheduling", ui's isSuppressed(), false)
+	set ui's lastFetchStart to 1000
+
+	set quotaFields to "{\"group\":\"Claude\",\"agent\":\"Claude\",\"key\":\"claude\",\"sub\":\"\",\"label\":\"7d\",\"used\":25,\"remaining\":75,\"state\":\"ok\",\"reset\":1130,\"age\":0,\"error\":\"\",\"error_detail\":\"\",\"absent\":false"
+	set legacyRow to quotaFields & "}"
+	set quotaRow to quotaFields & ",\"pace\":40,\"reset_expired\":false}"
+	set absentFields to "\",\"sub\":\"\",\"label\":\"\",\"used\":-1,\"remaining\":-1,\"state\":\"error\",\"reset\":0,\"age\":-1,\"error\":\"not_installed\",\"error_detail\":\"\",\"absent\":true}"
+	set absentClaude to "{\"group\":\"Claude\",\"agent\":\"Claude\",\"key\":\"claude" & absentFields
+	set absentCodex to "{\"group\":\"Codex\",\"agent\":\"Codex\",\"key\":\"codex" & absentFields
+	set absentAgy to "{\"group\":\"agy\",\"agent\":\"Agy\",\"key\":\"agy" & absentFields
+	my writeCache(cacheFile, "{\"updated\":1000,\"rows\":[" & quotaRow & "," & absentCodex & "]}", 2000)
+	ui's menuWillOpen:(missing value)
+	my check("invalid iconColor defaults to colour", ui's iconColored(), true)
+	my check("initial cache renders quota and countdown", (my menuText(ui) contains "75%") and (my menuText(ui) contains "↻ 2m"), true)
+	set goodRows to ui's usageRows
+	set goodAbsent to ui's absentAgents
+	set badStamp to 2001
+	set malformedCaches to {¬
+		{"array root", "[]"}, {"missing rows", "{}"}, {"null rows", "{\"updated\":1005,\"rows\":null}"}, ¬
+		{"scalar row", "{\"updated\":1005,\"rows\":[5]}"}, {"boolean timestamp", "{\"updated\":true,\"rows\":[" & absentAgy & "]}"}, ¬
+		{"text in number field", "{\"updated\":1005,\"rows\":[" & quotaFields & ",\"pace\":\"40\"}]}"}, ¬
+		{"boolean in number field", "{\"updated\":1005,\"rows\":[" & quotaFields & ",\"pace\":true}]}"}, ¬
+		{"number in boolean field", "{\"updated\":1005,\"rows\":[" & absentAgy & "," & quotaFields & ",\"reset_expired\":1}]}"}, ¬
+		{"number in text field", "{\"updated\":1005,\"rows\":[{\"group\":\"Claude\",\"agent\":1,\"key\":\"claude\",\"sub\":\"\",\"label\":\"7d\",\"used\":25,\"remaining\":75,\"state\":\"ok\",\"reset\":1130}]}"}, ¬
+		{"truncated JSON", "{\"updated\":1005,\"rows\":["}}
+	repeat with example in malformedCaches
+		set {caseName, badJSON} to contents of example
+		my writeCache(cacheFile, badJSON, badStamp)
+		ui's pollWhileOpen:(missing value)
+		my check(caseName & " preserves last-good cache", {ui's usageRows, ui's absentAgents, ui's updatedEpoch}, {goodRows, goodAbsent, 1000})
+		set labels to my menuText(ui)
+		my check(caseName & " leaves a usable menu with a read error", (labels contains "75%") and (labels contains "Couldn’t read usage cache") and (labels contains "Refresh"), true)
+		set badStamp to badStamp + 1
+	end repeat
+	fm's removeItemAtPath:cacheFile |error|:(missing value)
+	ui's pollWhileOpen:(missing value)
+	my check("missing cache preserves quota and shows read error", (my menuText(ui) contains "75%") and (my menuText(ui) contains "Couldn’t read usage cache"), true)
+
+	my writeCache(cacheFile, "{\"updated\":1010,\"rows\":[" & legacyRow & "]}", badStamp - 1)
+	ui's pollWhileOpen:(missing value)
+	my check("next good file recovers at the rejected stamp", {ui's updatedEpoch, ui's absentAgents, ui's cacheReadFailed}, {1010, {}, false})
+	my check("legacy row without pace renders the full menu", {|pace| of item 1 of (ui's usageRows), my menuText(ui) contains "75%", my menuText(ui) contains "Pace · expected if used evenly"}, {-1, true, true})
+
+	-- These JSON documents have equal lengths and all writes reuse the same mtime.
+	my writeCache(cacheFile, "{\"updated\":1011,\"rows\":[" & legacyRow & "]}", badStamp - 1)
+	ui's pollWhileOpen:(missing value)
+	my check("same-mtime atomic replacement reloads", ui's updatedEpoch, 1011)
+	my writeCacheFile(cacheFile, "{\"updated\":1010,\"rows\":[" & legacyRow & "]}", badStamp - 1, false)
+	ui's pollWhileOpen:(missing value)
+	my check("same-mtime same-size in-place rewrite reloads", ui's updatedEpoch, 1010)
+
+	set paddedJSON to current application's NSString's stringWithString:("{\"updated\":1010,\"rows\":[" & legacyRow & "]}")
+	set cacheLimit to ui's CACHE_BYTE_LIMIT
+	set atLimit to (paddedJSON's stringByPaddingToLength:cacheLimit withString:" " startingAtIndex:0) as text
+	my writeCache(cacheFile, atLimit, badStamp)
+	ui's pollWhileOpen:(missing value)
+	my check("valid cache at the read limit is accepted", ui's cacheReadFailed, false)
+	my writeCache(cacheFile, atLimit & " ", badStamp)
+	ui's pollWhileOpen:(missing value)
+	set labels to my menuText(ui)
+	my check("oversized valid JSON preserves already displayed quota and reports a read error", (labels contains "75%") and (labels contains "Couldn’t read usage cache"), true)
+	my writeCache(cacheFile, atLimit, badStamp)
+	ui's pollWhileOpen:(missing value)
+	my check("restoring the previously accepted bytes clears the read error", ui's cacheReadFailed, false)
+
+	set siblingRow to "{\"group\":\"Codex\",\"agent\":\"Codex\",\"key\":\"codex\",\"sub\":\"\",\"label\":\"5h\",\"used\":16,\"remaining\":84,\"state\":\"ok\",\"reset\":1310,\"age\":0}"
+	repeat with timingFields in {",\"reset\":1797817000000,\"age\":1e12,\"pace\":40,\"reset_expired\":true}", ",\"reset\":\"invalid\",\"age\":null}", "}"}
+		set timingRow to "{\"group\":\"Claude\",\"agent\":\"Claude\",\"key\":\"claude\",\"sub\":\"\",\"label\":\"7d\",\"used\":35,\"remaining\":65,\"state\":\"ok\"" & contents of timingFields
+		my writeCache(cacheFile, "{\"updated\":1010,\"rows\":[" & timingRow & "," & siblingRow & "]}", badStamp)
+		ui's pollWhileOpen:(missing value)
+		set labels to my menuText(ui)
+		my check("invalid age and reset keep the new percentage and render explicitly unknown", {labels contains "65%", labels contains "Snapshot age unknown", labels contains "Reset time unknown", labels contains "awaiting update", ui's cacheReadFailed}, {true, true, true, false, false})
+		my check("invalid timing keeps the other provider’s quota and countdown", {labels contains "84%", labels contains "↻ 5m"}, {true, true})
+	end repeat
+
+	set agyErrorRow to "{\"group\":\"agy Gemini\",\"agent\":\"Agy\",\"key\":\"agy\",\"sub\":\"Gemini\",\"label\":\"7d\",\"used\":-1,\"remaining\":-1,\"state\":\"error\",\"error\":\"read_failed\",\"error_detail\":\"invalid_usage\"}"
+	set claudeErrorRow to "{\"group\":\"Claude\",\"agent\":\"Claude\",\"key\":\"claude\",\"sub\":\"\",\"label\":\"\",\"used\":-1,\"remaining\":-1,\"state\":\"error\",\"error\":\"unreadable_snapshot\"}"
+	my writeCache(cacheFile, "{\"updated\":1010,\"rows\":[" & claudeErrorRow & "," & agyErrorRow & "]}", badStamp)
+	ui's pollWhileOpen:(missing value)
+	set labels to my menuText(ui)
+	my check("English menu identifies the weekly error and preserves the provider error", {labels contains "▲ Weekly · Couldn’t read usage", labels contains "▲ Couldn’t read snapshot"}, {true, true})
+	set ui's languageOverride to "ko"
+	ui's buildMenu()
+	set labels to my menuText(ui)
+	my check("Korean menu identifies the weekly error and preserves the provider error", {labels contains "▲ 주간 · 사용량을 읽을 수 없음", labels contains "▲ 스냅샷을 읽을 수 없음"}, {true, true})
+	set ui's languageOverride to "en"
+
+	my writeCache(cacheFile, "{\"updated\":1011,\"rows\":[" & legacyRow & "]}", badStamp)
+	ui's pollWhileOpen:(missing value)
+	set labels to my menuText(ui)
+	my check("future cache clock shows age as unknown and keeps quota", {labels contains "75%", labels contains "Snapshot age unknown", labels contains "Cache age unknown"}, {true, true, true})
+	my writeCache(cacheFile, "{\"updated\":1010,\"rows\":[" & legacyRow & "]}", badStamp)
+	ui's pollWhileOpen:(missing value)
+
+	ui's displaySlept:(missing value)
+	set ui's nowOverride to 1070
+	ui's pollWhileOpen:(missing value)
+	my check("open menu countdown follows the clock", my menuText(ui) contains "↻ 1m", true)
+	set ui's nowOverride to 1130
+	ui's pollWhileOpen:(missing value)
+	my check("open menu shows a reset that just expired", my menuText(ui) contains "Reset · awaiting update", true)
+	set ui's nowOverride to 1670
+	set ui's uptimeOverride to 1670
+	ui's pollWhileOpen:(missing value)
+	set labels to my menuText(ui)
+	my check("open menu ages a zero-age snapshot and warns of stale cache", (labels contains "◷ 11m ago") and (labels contains "Usage cache is stale"), true)
+	my check("open polling suppresses background refresh during sleep", worker's launches, 0)
+	ui's displayWoke:(missing value)
+	set ui's lastFetchStart to 1371
+	set ui's nowOverride to 100
+	ui's pollWhileOpen:(missing value)
+	my check("open polling waits for the uptime interval after a wall-clock rollback", worker's launches, 0)
+	set ui's uptimeOverride to 1671
+	ui's pollWhileOpen:(missing value)
+	my check("open polling launches a due refresh despite wall-clock rollback", {worker's launches, ui's lastFetchStart, ui's fetchInFlight, my menuText(ui) contains "Fetching…"}, {1, 1671, true, true})
+	set ui's REFRESH_INTERVAL to 1
+	set ui's nowOverride to 100000
+	set ui's uptimeOverride to 1672
+	my writeCache(cacheFile, "{\"updated\":1000,\"rows\":[" & legacyRow & "]}", badStamp)
+	ui's pollWhileOpen:(missing value)
+	ui's refreshNow:(missing value)
+	ui's refreshNow:(missing value)
+	my check("old cache, background polling and repeated manual refresh preserve the active request", {ui's updatedEpoch, worker's launches, ui's lastFetchStart, my menuText(ui) contains "Fetching…"}, {1000, 1, 1671, true})
+	set ui's REFRESH_INTERVAL to 300
+
+	set ui's nowOverride to 50
+	set ui's uptimeOverride to 1731
+	ui's pollWhileOpen:(missing value)
+	ui's menuDidClose:(missing value)
+	ui's menuWillOpen:(missing value)
+	ui's refreshNow:(missing value)
+	set labels to my menuText(ui)
+	my check("uptime expiry updates the footer and keeps coalescing all triggers until exit", {labels contains "Fetching…", labels contains "Usage refresh is taking longer than expected", worker's launches, ui's lastFetchStart}, {false, true, 1, 1671})
+
+	set ui's nowOverride to 1672
+	my writeCache(cacheFile, "{\"updated\":1672,\"rows\":[" & absentClaude & "," & absentCodex & "," & absentAgy & "]}", badStamp)
+	my writeCache(gateFile, "", badStamp)
+	(ui's fetchTask)'s waitUntilExit()
+	ui's pollWhileOpen:(missing value)
+	set labels to my menuText(ui)
+	my check("tracked success clears the slow state and the all-absent cache renders", {labels contains "No supported CLI installed", labels contains "Loading usage…", labels contains "Fetching…", labels contains "taking longer", ui's fetchTask}, {true, false, false, false, missing value})
+	my check("all absent hides all agents", ui's presentAgents(), {})
+
+	set worker's taskArguments to {gateFile, "42"}
+	ui's refreshNow:(missing value)
+	(ui's fetchTask)'s waitUntilExit()
+	ui's pollWhileOpen:(missing value)
+	set labels to my menuText(ui)
+	my check("a real failing worker exit clears fetching and reports failure", {labels contains "Usage refresh failed", labels contains "Fetching…", ui's fetchTask}, {true, false, missing value})
+	set worker's executablePath to tempDir & "/missing-worker"
+	ui's refreshNow:(missing value)
+	set labels to my menuText(ui)
+	my check("a missing executable reports launch failure without leaving an active request", {labels contains "Couldn’t start usage refresh", labels contains "Fetching…", ui's fetchTask}, {true, false, missing value})
+	set worker's executablePath to workerPath
+	set worker's taskArguments to {gateFile, "0"}
+	ui's refreshNow:(missing value)
+	(ui's fetchTask)'s waitUntilExit()
+	ui's pollWhileOpen:(missing value)
+	set labels to my menuText(ui)
+	my check("successful retry clears the indicator even without a new cache", {labels contains "Couldn’t start usage refresh", labels contains "Fetching…", ui's fetchTask}, {false, false, missing value})
+
+	set ui's languageOverride to "ko"
+	ui's buildMenu()
+	my check("all absent completes the Korean menu", my menuText(ui) contains "설치된 지원 CLI가 없습니다", true)
+end runCacheTests
+
 on run
 	set root to do shell script "cd " & quoted form of (POSIX path of ((path to me as text) & "::")) & "/.. && pwd"
 	set ui to load script ((root & "/build/UsageBar.app/Contents/Resources/Scripts/main.scpt") as POSIX file)
@@ -20,7 +286,7 @@ on run
 	my check("background due at 300s", ui's fetchDue(1300, 1000, 300, false), true)
 	my check("background not due at 299s", ui's fetchDue(1299, 1000, 300, false), false)
 	my check("suppressed never due", ui's fetchDue(99999, 0, 300, true), false)
-	my check("first fetch due", ui's fetchDue(1000, 0, 300, false), true)
+	my check("first fetch is due even just after system startup", ui's fetchDue(10, missing value, 300, false), true)
 	my check("open within cooldown", ui's fetchDue(1059, 1000, ui's OPEN_COOLDOWN, false), false)
 	my check("open after cooldown", ui's fetchDue(1060, 1000, ui's OPEN_COOLDOWN, false), true)
 	my check("intervals", {ui's REFRESH_INTERVAL, ui's OPEN_COOLDOWN}, {300, 60})
@@ -160,6 +426,7 @@ on run
 	set oldZone to current application's NSTimeZone's defaultTimeZone()
 	current application's NSTimeZone's setDefaultTimeZone:(current application's NSTimeZone's timeZoneForSecondsFromGMT:0)
 	set ui's updatedEpoch to 1798355400 - 172800
+	set ui's nowOverride to ui's updatedEpoch
 	set shortReset to {|reset|:(ui's updatedEpoch + 3900), |reset_expired|:false}
 	set longReset to {|reset|:1798355400, |reset_expired|:false}
 	set unknownReset to {|reset|:0, |reset_expired|:false}
@@ -194,12 +461,15 @@ on run
 	my check("Korean pace option", (((((ui's iconMenuItem())'s submenu())'s itemAtIndex:6)'s title()) as text), "페이스 대비 표시")
 	my check("Korean pace tooltip", ui's titleTooltip("lowest"), "Agy 페이스보다 8%p 초과 사용")
 	my check("Korean ahead and on pace", {ui's deltaDescription(12), ui's deltaDescription(0)}, {"페이스보다 12%p 여유", "페이스와 동일"})
-	my check("hidden ages", {ui's ageText({|age|:600}), ui's ageText({|age|:-1}), ui's ageText({})}, {"", "", ""})
+	my check("fresh ages are hidden and unknown ages are explicit", {ui's ageText({|age|:600}), ui's ageText({|age|:-1}), ui's ageText({})}, {"", "스냅샷 경과 시간 알 수 없음", "스냅샷 경과 시간 알 수 없음"})
 	my check("old cache reset", ui's resetText({|reset|:(ui's updatedEpoch - 1)}), "리셋됨 · 갱신 대기")
 	my check("past reset with stale false flag", ui's resetText({|reset|:(ui's updatedEpoch - 3700), |reset_expired|:false}), "리셋됨 · 갱신 대기")
 	my check("negative duration clamps", ui's durationText(-3700), "0분")
 	my check("old cache error", ui's errorText({}), "데이터를 읽을 수 없음")
 	current application's NSTimeZone's setDefaultTimeZone:oldZone
+
+	set cacheUI to load script ((root & "/build/UsageBar.app/Contents/Resources/Scripts/main.scpt") as POSIX file)
+	my cacheTests(cacheUI)
 
 	if failures is {} then return "OK " & passes & " checks"
 	set AppleScript's text item delimiters to linefeed

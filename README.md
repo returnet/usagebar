@@ -28,7 +28,7 @@ osascript build.applescript
 | `src/UsageBar.applescript` | `build/UsageBar.app`: stay-open applet, menu bar only (no Dock icon), ad-hoc signed |
 | `src/UsageFetch.applescript` | `build/UsageBar.app/Contents/Resources/fetch.scpt`: the collector the app runs in the background |
 
-The script then copies the bundle to **`~/Applications/UsageBar.app`** (your personal Applications folder, no admin rights needed). If UsageBar was running, the script quits it and relaunches the new copy.
+The script installs the verified bundle to **`~/Applications/UsageBar.app`** (your personal Applications folder, no admin rights needed). If that installed copy is running, the script waits for it to quit and relaunches the replacement. To install elsewhere, run `osascript build.applescript "/path/to/Applications"`.
 
 Use `build.applescript` rather than Script Editor's *Export → Application*. An export would leave out the collector, the menu-bar-only flag and the bundle id that settings are stored under.
 
@@ -40,7 +40,7 @@ Use `build.applescript` rather than Script Editor's *Export → Application*. An
 | `/Applications/UsageBar.app` as a link (recommended if you want it in the shared Applications folder) | `sudo ln -s ~/Applications/UsageBar.app /Applications/UsageBar.app` | The link keeps pointing at the fresh build |
 | `/Applications/UsageBar.app` as a copy | Quit UsageBar, then drag `build/UsageBar.app` onto **Applications** in Finder, or run `sudo ditto build/UsageBar.app /Applications/UsageBar.app`. Delete `~/Applications/UsageBar.app` afterwards so only one copy exists. | Copy it again after each rebuild |
 
-Don't run the app straight from `build/`. The project usually sits under `~/Documents`, which makes macOS ask for Documents access, and every rebuild deletes that folder. For the same reason, don't link to `build/UsageBar.app`; link to the installed copy as shown above.
+Run the installed copy. The project usually sits under `~/Documents`, where macOS can ask for Documents access when running the app from `build/`. Rebuilds also replace `build/UsageBar.app`. Point any link at the installed copy as shown above.
 
 The app is built and signed on your own Mac, so Gatekeeper does not quarantine it. `sudo` is only needed if macOS refuses to write to `/Applications`.
 
@@ -90,7 +90,7 @@ If you set up the Claude status line only for UsageBar, also remove that setting
 
 **100%** means the quota window is unused. The bar fills to the remaining percentage. The pace tick marks how much quota would remain if you used it evenly through the window. **Running low** means at most 15% remains or the remaining percentage is below the pace tick. **Almost out** takes precedence at 5% or less.
 
-The top summary shows the lowest remaining percentage overall or for the selected agent. The summary and all icon styles consider only the longest available window for each agent. For example, if an agent has 5-hour and weekly windows, its weekly rows are used. Both Agy model groups' weekly rows count when they are available. The rows below the summary show remaining percentages and reset times for all windows. A snapshot age appears in an agent header when the first row's reported age exceeds 10 minutes. The footer shows when the cache was updated and whether a fetch is in progress.
+The top summary shows the lowest remaining percentage overall or for the selected agent. The summary and all icon styles consider only the longest available window for each agent. For example, if an agent has 5-hour and weekly windows, its weekly rows are used. Both Agy model groups' weekly rows count when they are available. The rows below the summary show remaining percentages and reset times for all windows. Snapshot ages and reset countdowns use the current time. The agent header reports when the first quota row's snapshot age is unknown or more than 10 minutes old. The footer shows the last successful cache update, cache status, and refresh progress or failure.
 
 ![Four icon styles in color and monochrome](docs/images/icons.png)
 
@@ -99,7 +99,7 @@ The top summary shows the lowest remaining percentage overall or for the selecte
 - **Language** offers **Automatic (System)**, **English**, and **한국어**. Automatic uses Korean if the first preferred system language is Korean (`ko`, `ko-KR`, …) and English otherwise.
 - **Refresh** (⌘R) requests a refresh immediately. **Quit UsageBar** exits the app.
 
-UsageBar fetches at launch and checks whether a background refresh is due every 10 seconds, with a 300-second interval measured from the last fetch request. Opening the menu requests a fetch after a 60-second cooldown. Manual refresh bypasses the cooldown. Background refresh pauses while the display is asleep, the screen saver is active, the screen is locked, or the session is inactive.
+UsageBar checks for a background refresh at launch and every 10 seconds, or every second while the menu is open. The refresh interval is 300 seconds from the last fetch attempt. Opening the menu requests a fetch after a 60-second cooldown. Manual refresh bypasses the cooldown. Requests made while a refresh is running share that refresh. Background refresh pauses while the display is asleep, the screen saver is active, the screen is locked, or the session is inactive.
 
 ## Data sources
 
@@ -148,8 +148,8 @@ Merge this setting into `~/.claude/settings.json`. If you already have a status 
 
 ### Codex and Agy
 
-- **Codex** requests `account/rateLimits/read` from `codex app-server`. If the live call produces no usable response or no window rows, it looks for the newest `token_count` event containing rate limits in the tails of the five most recently modified `~/.codex/sessions/*/*/*/rollout-*.jsonl` logs.
-- **Agy** runs `agy -p /usage` and parses the tab-separated remaining percentages and optional reset times for the five-hour and weekly windows in **Gemini** and **Claude / GPT**.
+- **Codex** requests `account/rateLimits/read` from `codex app-server`. If the live call produces no usable response or no window rows, it looks for the newest complete `token_count` event with a valid timestamp and a usable quota window in the tails of the five most recently modified `~/.codex/sessions/*/*/*/rollout-*.jsonl` logs.
+- **Agy** runs `agy -p /usage` and parses the tab-separated remaining percentages and optional reset times for the five-hour and weekly windows in **Gemini** and **Claude / GPT**. A malformed percentage shows a usage error for that window. An unreadable reset time shows **Reset time unknown** and keeps the percentage.
 
 ## Privacy and permissions
 
@@ -162,15 +162,16 @@ The collector reads the Claude snapshot and, for Codex fallback, the local rollo
 | Menu label or symptom | Meaning and what to check |
 | --- | --- |
 | **Not installed**, or an agent is hidden and its icon choice disabled | UsageBar could not find the CLI on its PATH. Check where it is installed, then refresh. This status is normally hidden with the agent. |
-| **No snapshot** | The Claude snapshot file was missing or unreadable. Check the configured command and send a prompt in Claude Code. |
-| **Couldn’t read snapshot** | The Claude snapshot could not be decoded with the expected top-level fields. Check its JSON and compare it with the example. |
+| **No snapshot** | The Claude snapshot file was missing. Check the configured command and send a prompt in Claude Code. |
+| **Couldn’t read snapshot** | UsageBar needs a readable UTF-8 JSON file of at most 1 MiB with a numeric `captured_at` and a `rate_limits` object. Check its JSON and compare it with the example. |
 | **No data** | Claude had no supported quota windows, or Codex returned no windows from live data or logs. Check CLI configuration and try a session that produces usage data. |
 | **Timed out** | The Agy command timed out. Check whether `agy -p /usage` completes in a terminal. A Codex live timeout falls back to logs and may appear as **No data**. |
 | **agy error (n)** | Agy exited with an error. The number is its exit status. Run `agy -p /usage` to inspect its output. |
 | **Couldn’t parse output** | Agy returned no recognized quota rows. Check that its output includes the expected groups and tab-separated quota fields. |
 | **Couldn’t read data** | A source failed during collection. Check that the CLI and its input data are available. |
 | **Couldn’t read usage**, **Couldn’t read reset time**, or **Couldn’t read usage window** | A quota, reset timestamp, or window duration had an invalid value. Check for numeric fields in the source data. |
-| **Reset time unknown** or **Reset · awaiting update** | The reset timestamp was unavailable, or the cached window has expired. An expired window is shown as 100% remaining without a pace tick until the source supplies updated data. |
-| **Loading usage…** | No visible quota rows are loaded. Wait for the first fetch, then check that at least one supported CLI is available. |
+| **Reset time unknown** or **Reset · awaiting update** | The reset timestamp was unavailable, or the cached window has expired. The displayed quota remains at its last collected value until the next successful update. |
+| **Loading usage…** | The first successful cache update is pending. |
+| **No supported CLI installed** | The collector found none of the supported CLIs. |
 
 See the [developer guide](docs/DEVELOPMENT.md) for the cache schema, tests, and previews.
