@@ -26,6 +26,15 @@ assert_bundle() {
         fail "LSUIElement must be true in $bundle_path"
     test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist_path")" = local.usagebar.UsageBar ||
         fail "Wrong bundle identifier in $bundle_path"
+    test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist_path")" = applet.icns ||
+        fail "Wrong bundle icon file in $bundle_path"
+    cmp -s "$project_dir/assets/UsageBar.icns" "$bundle_path/Contents/Resources/applet.icns" ||
+        fail "Bundle icon differs from assets/UsageBar.icns in $bundle_path"
+    test ! -e "$bundle_path/Contents/Resources/Assets.car" ||
+        fail "Stock asset catalog remains in $bundle_path"
+    if /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$plist_path" >/dev/null 2>&1; then
+        fail "CFBundleIconName remains in $bundle_path"
+    fi
     /usr/bin/codesign --verify --deep --strict "$bundle_path"
 }
 
@@ -37,6 +46,8 @@ other_copy="$test_dir/Other Applications/UsageBar.app"
 mkdir -p "$source_dir" "$installed_app" "$decoy_app" "$other_copy"
 cp "$project_dir/build.applescript" "$source_dir/"
 /usr/bin/ditto "$project_dir/src" "$source_dir/src"
+mkdir "$source_dir/assets"
+cp "$project_dir/assets/UsageBar.icns" "$source_dir/assets/"
 
 # Exercise the exact matcher before invoking any build. No app is launched.
 /usr/bin/osacompile -o "$test_dir/build.scpt" "$source_dir/build.applescript"

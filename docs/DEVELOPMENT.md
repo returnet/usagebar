@@ -11,8 +11,10 @@
 | `build.applescript` | Compiles the applet and its fetcher, configures the bundle, signs it ad hoc, and installs it. |
 | `tests/test_fetch.applescript` | Verifies source parsing, normalized rows, error isolation, the cache, lock ownership, and command deadlines. |
 | `tests/test_ui.applescript` | Verifies refresh scheduling and worker lifecycle, filtering, icon and summary selection, localized menu text, and rendering from real cache files. |
-| `tests/test_build.sh` | Checks signing, failed-build recovery, concurrent installs, and bundle path matching in temporary directories. |
+| `tests/test_build.sh` | Checks the bundled app icon, signing, failed-build recovery, concurrent installs, and bundle path matching in temporary directories. |
 | `tools/preview.applescript` | Renders menu and icon PNGs from the compiled UI. |
+| `tools/make-icon.applescript` | Renders the app icon at each iconset size. Run `osascript tools/make-icon.applescript` to regenerate the assets. |
+| `assets/` | Contains the bundled `UsageBar.icns` icon and its 1024-pixel PNG preview. |
 | `docs/images/` | Screenshots used in the two READMEs. |
 
 The project uses AppleScript and AppleScriptObjC with Foundation and AppKit. Scripts invoke macOS tools through inline `do shell script` commands. The app bundle needs no separate Python or shell helper files.

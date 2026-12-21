@@ -72,6 +72,13 @@ on compileBundle(projectDir, stagedPath)
 	my runCommand("/usr/bin/plutil", {"-replace", "LSUIElement", "-bool", "true", plistPath})
 	my runCommand("/usr/bin/plutil", {"-replace", "CFBundleIdentifier", "-string", bundleID, plistPath})
 	my runCommand("/usr/bin/plutil", {"-replace", "CFBundleName", "-string", "UsageBar", plistPath})
+	my runCommand("/bin/cp", {projectDir & "/assets/UsageBar.icns", contentsPath & "/Resources/applet.icns"})
+	my runCommand("/bin/rm", {"-f", contentsPath & "/Resources/Assets.car"})
+	my runCommand("/usr/bin/plutil", {"-replace", "CFBundleIconFile", "-string", "applet.icns", plistPath})
+	set bundleInfo to current application's NSDictionary's dictionaryWithContentsOfFile:plistPath
+	if (bundleInfo's objectForKey:"CFBundleIconName") is not missing value then
+		my runCommand("/usr/bin/plutil", {"-remove", "CFBundleIconName", plistPath})
+	end if
 	my runCommand("/usr/bin/codesign", {"--force", "--deep", "--sign", "-", stagedPath})
 	my verifyBundle(stagedPath)
 end compileBundle
