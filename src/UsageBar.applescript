@@ -202,21 +202,51 @@ on registerObservers()
 	dnc's addObserver:me selector:"lockedOn:" |name|:"com.apple.screenIsLocked" object:(missing value)
 	dnc's addObserver:me selector:"lockedOff:" |name|:"com.apple.screenIsUnlocked" object:(missing value)
 	if startupStateOverride is missing value then
-		set sessionDict to current application's CGSessionCopyCurrentDictionary()
-		set displayID to current application's CGMainDisplayID()
-		set displayAsleep to displayID is not 0 and ((current application's CGDisplayIsAsleep(displayID)) as integer) > 0
+		set sessionDict to my consoleSessionDict()
+		set displayAsleep to false
+		try
+			set displayID to current application's CGMainDisplayID()
+			set displayAsleep to displayID is not 0 and ((current application's CGDisplayIsAsleep(displayID)) as integer) > 0
+		end try
 	else
 		set {sessionDict, displayAsleep} to startupStateOverride
 	end if
-	set sessionInactive to true
-	set screenLocked to false
-	if sessionDict is not missing value then
-		set onConsole to sessionDict's objectForKey:(current application's kCGSessionOnConsoleKey)
-		if onConsole is not missing value then set sessionInactive to not ((onConsole's boolValue()) as boolean)
-		set lockedFlag to sessionDict's objectForKey:"CGSSessionScreenIsLocked"
-		if lockedFlag is not missing value then set screenLocked to (lockedFlag's boolValue()) as boolean
-	end if
+	set {sessionInactive, screenLocked} to my sessionFlags(sessionDict)
 end registerObservers
+
+-- Fail open: an unreadable session state must never stop background refresh.
+on sessionFlags(sessionDict)
+	set inactiveFlag to false
+	set lockedState to false
+	try
+		set onConsole to sessionDict's objectForKey:"kCGSSessionOnConsoleKey"
+		if onConsole is not missing value then set inactiveFlag to not ((onConsole's boolValue()) as boolean)
+		set lockedFlag to sessionDict's objectForKey:"CGSSessionScreenIsLocked"
+		if lockedFlag is not missing value then set lockedState to (lockedFlag's boolValue()) as boolean
+	on error
+		return {false, false}
+	end try
+	return {inactiveFlag, lockedState}
+end sessionFlags
+
+-- CGSessionCopyCurrentDictionary() returns a CFDictionary that AppleScriptObjC cannot
+-- message, so read this user's entry from IOConsoleUsers as a real NSDictionary instead.
+on consoleSessionDict()
+	try
+		set plistText to do shell script "/usr/sbin/ioreg -n Root -d1 -a"
+		set plistData to (current application's NSString's stringWithString:plistText)'s dataUsingEncoding:(current application's NSUTF8StringEncoding)
+		set rootValue to current application's NSPropertyListSerialization's propertyListWithData:plistData options:0 format:(missing value) |error|:(missing value)
+		if rootValue is missing value then return missing value
+		set consoleUsers to rootValue's objectForKey:"IOConsoleUsers"
+		if consoleUsers is missing value then return missing value
+		set userName to current application's NSUserName()
+		repeat with i from 0 to ((consoleUsers's |count|()) as integer) - 1
+			set entry to (consoleUsers's objectAtIndex:i)
+			if ((entry's objectForKey:"kCGSSessionUserNameKey")'s isEqualToString:userName) as boolean then return entry
+		end repeat
+	end try
+	return missing value
+end consoleSessionDict
 
 on displaySlept:aNote
 	set displayAsleep to true

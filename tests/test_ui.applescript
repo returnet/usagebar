@@ -105,6 +105,13 @@ on runCacheTests(ui, tempDir, fm)
 	set ui's uptimeOverride to 1010
 	set ui's theMenu to current application's NSMenu's alloc()'s init()
 
+	-- Real startup probe (no override): must not error and must not suppress in this logged-in session.
+	set realSession to ui's consoleSessionDict()
+	my check("real console session is readable", realSession is not missing value, true)
+	my check("real console session is active and unlocked", ui's sessionFlags(realSession), {false, false})
+	my check("unreadable session state fails open", ui's sessionFlags(current application's NSData's |data|()), {false, false})
+	my check("missing session state fails open", ui's sessionFlags(missing value), {false, false})
+
 	set inactiveSession to current application's NSDictionary's dictionaryWithDictionary:{|kCGSSessionOnConsoleKey|:false, |CGSSessionScreenIsLocked|:true}
 	set ui's startupStateOverride to {inactiveSession, true}
 	ui's startMonitoring()
