@@ -60,7 +60,7 @@ Timestamps are Unix epoch seconds. Durations and ages are in seconds unless spec
 
 ### Optional header accounting
 
-Only the first row for each installed agent carries these optional fields. Older caches omit them and render the quota header without the extra legend.
+Only the first row for each installed agent carries these optional fields. Older caches omit them and render the quota header without amounts.
 
 | Field | Meaning |
 | --- | --- |

@@ -77,7 +77,6 @@ property localizedStrings : {¬
 	|tightest_limit|:{"Tightest limit", "가장 빠듯한 한도"}, ¬
 	|selected_agent|:{"Selected agent", "선택 에이전트"}, ¬
 	|remaining|:{"left", "남음"}, ¬
-	|pace_legend|:{"Pace · expected if used evenly", "페이스 · 균등 사용 시 예상 잔량"}, ¬
 	|updated|:{"Updated", "업데이트"}, ¬
 	|fetching|:{"Fetching…", "조회 중…"}, ¬
 	|loading|:{"Loading usage…", "사용량을 불러오는 중…"}, ¬
@@ -109,7 +108,6 @@ property localizedStrings : {¬
 	|invalid_usage|:{"Couldn’t read usage", "사용량을 읽을 수 없음"}, ¬
 	|invalid_reset|:{"Couldn’t read reset time", "리셋 시간을 읽을 수 없음"}, ¬
 	|invalid_window|:{"Couldn’t read usage window", "사용량 기간을 읽을 수 없음"}} & {¬
-	|cost_legend|:{"Weekly · API estimate / plan cost (max of used, pace)", "주간 · API 추정액 / 구독료 (사용률과 페이스 중 큰 쪽)"}, ¬
 	|cost_tip|:{"Weekly API price estimate / subscription cost. The cost is one week of the plan times the quota used or the time elapsed, whichever is larger, so running below pace lowers x. x is the API estimate divided by that cost. ≥ marks a lower bound. Without a valid weekly reset, amounts cover the last 7 days.", "주간 API 요금 추정액 / 구독료입니다. 구독료는 1주 요금에 쿼터 사용률과 시간 경과율 중 큰 값을 곱합니다. 페이스보다 덜 쓰면 x가 낮아집니다. x는 API 추정액이 구독료의 몇 배인지 나타냅니다. ≥는 최솟값입니다. 유효한 주간 리셋 시각이 없으면 최근 7일을 계산합니다."}, ¬
 	|calculating|:{"Calculating…", "계산 중…"}, ¬
 	|no_supported_cli|:{"No supported CLI installed", "설치된 지원 CLI가 없습니다"}, ¬
@@ -1485,7 +1483,6 @@ on buildMenu()
 		set lastAgent to ""
 		set lastSub to ""
 		set {headers, widths, fontSize, blockW, extraH} to my headerLayout()
-		set showCosts to blockW > 0
 		set headerIndex to 0
 		set sectionRows to {}
 		repeat with r in usageRows
@@ -1525,15 +1522,6 @@ on buildMenu()
 			end if
 		end repeat
 		my addSection(sectionRows)
-
-		-- legend
-		set legendH to 0
-		if showCosts then set legendH to 16
-		set v to my mkView(24 + legendH)
-		my mkRect(v, my tone("tick"), padX, 7 + legendH, 2, 10, 1)
-		my mkLabel(v, my tr("pace_legend"), 11, wReg, sec, padX + 8, 4 + legendH, innerW - 8, 14, alignL, false)
-		if showCosts then my mkLabel(v, my tr("cost_legend"), 11, wReg, sec, padX, 4, innerW, 14, alignL, false)
-		my addViewItem(v)
 	end if
 
 	theMenu's addItem:(current application's NSMenuItem's separatorItem())
