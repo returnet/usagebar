@@ -51,6 +51,8 @@ property agentOverride : missing value -- preview/tests only: overrides the icon
 property colorOverride : missing value -- preview/tests only: true/false overrides the iconColor pref
 property paceDeltaOverride : missing value -- preview/tests only: overrides the paceDelta pref
 property languageOverride : missing value -- preview/tests only: overrides the language pref
+property costsOverride : missing value -- preview/tests only: overrides the costAnalysis pref
+property refetchWanted : false -- cost analysis was turned on during a fetch that may have skipped it
 property forceDark : missing value -- preview only: true/false overrides the system appearance
 property cachePathOverride : missing value -- tests only
 property nowOverride : missing value -- tests only
@@ -91,6 +93,7 @@ property localizedStrings : {¬
 	|behind_pace|:{"%@ behind pace", "페이스보다 %@ 초과 사용"}, ¬
 	|on_pace|:{"On pace", "페이스와 동일"}, ¬
 	|agent_to_show|:{"Agent to show", "표시할 에이전트"}, ¬
+	|cost_analysis|:{"Cost analysis", "사용금액 분석"}, ¬
 	|refresh|:{"Refresh", "새로 고침"}, ¬
 	|quit|:{"Quit UsageBar", "UsageBar 종료"}, ¬
 	|language|:{"Language", "언어"}, ¬
@@ -184,6 +187,10 @@ on pollFetch()
 		set fetchInFlight to false
 		set fetchIssue to ""
 		if exitStatus is not 0 then set fetchIssue to "fetch_failed"
+		if refetchWanted then
+			set refetchWanted to false
+			my startFetch()
+		end if
 		return true
 	end if
 	if fetchInFlight and ((my monotonicTime()) - lastFetchStart ≥ FETCH_TIMEOUT) then
@@ -633,8 +640,18 @@ on pctText(v)
 	return ((round v rounding as taught in school) as integer as text) & "%"
 end pctText
 
+-- Every menu label stays on one line and ends in "…" when it cannot fit.
+on newLabel(txt)
+	set rawText to current application's NSString's stringWithString:txt
+	set textLines to rawText's componentsSeparatedByCharactersInSet:(current application's NSCharacterSet's newlineCharacterSet())
+	set f to current application's NSTextField's labelWithString:(textLines's componentsJoinedByString:" ")
+	f's setLineBreakMode:(current application's NSLineBreakByTruncatingTail)
+	f's setMaximumNumberOfLines:1
+	return f
+end newLabel
+
 on mkLabel(parent, txt, sz, wt, col, x, y, w, h, align, tabular)
-	set f to current application's NSTextField's labelWithString:txt
+	set f to my newLabel(txt)
 	if tabular then
 		f's setFont:(current application's NSFont's monospacedDigitSystemFontOfSize:sz weight:wt)
 	else
@@ -643,6 +660,7 @@ on mkLabel(parent, txt, sz, wt, col, x, y, w, h, align, tabular)
 	f's setTextColor:col
 	f's setAlignment:align
 	f's setFrame:{{x, y}, {w, h}}
+	if ((f's intrinsicContentSize())'s width as real) > w then f's setToolTip:(f's stringValue())
 	parent's addSubview:f
 	return f
 end mkLabel
@@ -759,14 +777,23 @@ end iconAgent
 -- colour icon (agent hues) or monochrome (template image / label colour); default colour
 on iconColored()
 	if colorOverride is not missing value then return colorOverride
-	set v to current application's NSUserDefaults's standardUserDefaults()'s objectForKey:"iconColor"
+	return my prefOnByDefault("iconColor")
+end iconColored
+
+on costsEnabled()
+	if costsOverride is not missing value then return costsOverride
+	return my prefOnByDefault("costAnalysis")
+end costsEnabled
+
+on prefOnByDefault(k)
+	set v to current application's NSUserDefaults's standardUserDefaults()'s objectForKey:k
 	if v is missing value then return true
 	try
 		return v as boolean
 	on error
 		return true
 	end try
-end iconColored
+end prefOnByDefault
 
 on setPref(k, v)
 	current application's NSUserDefaults's standardUserDefaults()'s setObject:v forKey:k
@@ -812,6 +839,11 @@ on windowMinutes(lbl)
 	return 0
 end windowMinutes
 
+-- The summary and icons follow Agy's Gemini quota. Its Claude / GPT quota has rows only.
+on countsInSummary(r)
+	return |remaining| of r ≥ 0 and |key| of r is not "agy2"
+end countsInSummary
+
 -- the agent's widest window (e.g. weekly); ties go to the lowest remaining; 0 if none
 on widestIndex(agentName)
 	set best to 0
@@ -819,7 +851,7 @@ on widestIndex(agentName)
 	set bestVal to 1000
 	repeat with i from 1 to count of usageRows
 		set r to item i of usageRows
-		if (|agent| of r) is agentName and (|remaining| of r) ≥ 0 then
+		if (|agent| of r) is agentName and my countsInSummary(r) then
 			set ln to my windowMinutes(|label| of r)
 			set v to |remaining| of r
 			if ln > bestLen or (ln = bestLen and v < bestVal) then
@@ -832,7 +864,7 @@ on widestIndex(agentName)
 	return best
 end widestIndex
 
--- Keep all rows tied for widest, including both Agy model groups.
+-- Keep all rows tied for widest.
 on lowestDelta(agentName)
 	set candidateAgents to my presentAgents()
 	if agentName is not "" then set candidateAgents to {agentName}
@@ -844,7 +876,7 @@ on lowestDelta(agentName)
 			set widestLen to my windowMinutes(|label| of item idx of usageRows)
 			repeat with i from 1 to count of usageRows
 				set r to item i of usageRows
-				if (|agent| of r) is (contents of nm) and (|remaining| of r) ≥ 0 and (my windowMinutes(|label| of r)) = widestLen then
+				if (|agent| of r) is (contents of nm) and my countsInSummary(r) and (my windowMinutes(|label| of r)) = widestLen then
 					-- Older caches may lack pace entirely.
 					set rowPace to -1
 					try
@@ -1060,6 +1092,17 @@ on toggleColor:sender
 	my refreshTitle:(missing value)
 end toggleColor:
 
+-- Turning it off hides the figures at once. The collector reads the same pref.
+on toggleCosts:sender
+	set turnOn to not (my costsEnabled())
+	my setPref("costAnalysis", turnOn)
+	set refetchWanted to false
+	if turnOn then
+		my pollFetch()
+		if not (my startFetch()) then set refetchWanted to true
+	end if
+end toggleCosts:
+
 on togglePaceDelta:sender
 	if not (my supportsPaceDelta(my iconStyle())) then return
 	my setPref("paceDelta", not (my paceDeltaEnabled()))
@@ -1224,7 +1267,32 @@ on usdText(amount)
 	return "$" & my groupedNumber(amount, 2)
 end usdText
 
+-- Shorten a formatted figure to three digits and a unit: ≥$1,234,567.89 → ≥$1.23M.
+-- Digits are cut, not rounded, so "≥" stays true. Figures below 10,000 stay exact.
+on compactFigure(txt)
+	set prefixText to ""
+	repeat while txt is not "" and "0123456789" does not contain (character 1 of txt)
+		set prefixText to prefixText & character 1 of txt
+		if (count of txt) = 1 then return prefixText
+		set txt to text 2 thru -1 of txt
+	end repeat
+	set digitText to ""
+	repeat with ch in characters of txt
+		if contents of ch is "." then exit repeat
+		if contents of ch is not "," then set digitText to digitText & ch
+	end repeat
+	set digitCount to count of digitText
+	if digitCount < 5 then return prefixText & txt
+	set unitIndex to (digitCount - 1) div 3
+	if unitIndex > 4 then return prefixText & "999T+"
+	set leadCount to digitCount - 3 * unitIndex
+	set shortText to text 1 thru leadCount of digitText
+	if leadCount < 3 then set shortText to shortText & "." & text (leadCount + 1) thru 3 of digitText
+	return prefixText & shortText & item unitIndex of {"K", "M", "B", "T"}
+end compactFigure
+
 on costParts(r)
+	if not (my costsEnabled()) then return {"", "", ""}
 	try
 		if |calculating| of r is true then return {"", "", my tr("calculating")}
 		set apiText to my usdText(|api_usd| of r)
@@ -1307,15 +1375,14 @@ end columnWidths
 
 -- Format each visible header once. Pick a single size and line for the whole menu.
 on headerLayout()
-	set probe to current application's NSTextField's labelWithString:""
+	set probe to my newLabel("")
 	-- Match the centred badge field's AppKit padding when measuring it.
-	set badgeProbe to current application's NSTextField's labelWithString:""
+	set badgeProbe to my newLabel("")
 	badgeProbe's setAlignment:(current application's NSTextAlignmentCenter)
-	badgeProbe's setLineBreakMode:(current application's NSLineBreakByTruncatingTail)
-	badgeProbe's setMaximumNumberOfLines:1
 	set nameFont to current application's NSFont's systemFontOfSize:13 weight:(current application's NSFontWeightSemibold)
 	set planFont to current application's NSFont's systemFontOfSize:11 weight:(current application's NSFontWeightMedium)
 	set headers to {}
+	set compactHeaders to {}
 	set lastAgent to ""
 	set availableW to W - 2 * padX
 	repeat with r in usageRows
@@ -1338,18 +1405,27 @@ on headerLayout()
 			if planName is not "" then set badgeW to (my fieldWidth(badgeProbe, planName, planFont)) + 6
 			set room to W - padX - (padX + 18 + nameW + badgeW) - 6
 			if room < availableW then set availableW to room
-			set end of headers to {|nameWidth|:nameW, |badgeWidth|:badgeW, |plan|:planName, |figures|:{apiText, slashText, subText, ratioText}, |ratioTone|:tintKey}
+			set fullFigures to {apiText, slashText, subText, ratioText}
+			set shortFigures to fullFigures
+			if slashText is not "" then set shortFigures to {my compactFigure(apiText), slashText, my compactFigure(subText), my compactFigure(ratioText)}
+			set hdr to {|nameWidth|:nameW, |badgeWidth|:badgeW, |plan|:planName, |fullFigures|:fullFigures, |ratioTone|:tintKey}
+			set end of headers to hdr & {|figures|:fullFigures}
+			set end of compactHeaders to hdr & {|figures|:shortFigures}
 		end if
 	end repeat
-	set secondLine to missing value
-	repeat with sz in {12, 11, 10.5, 10, 9, 8}
-		set fontSize to contents of sz
-		set {widths, blockW} to my columnWidths(headers, probe, fontSize)
-		if blockW is 0 or (fontSize ≥ 10 and blockW ≤ availableW) then return {headers, widths, fontSize, blockW, 0}
-		if secondLine is missing value and blockW ≤ W - 2 * padX then set secondLine to {headers, widths, fontSize, blockW, 18}
-		if fontSize ≤ 10 and secondLine is not missing value then return secondLine
+	-- Beside the badges first, then on a second line. Shorten large figures before
+	-- moving them, and never go below 10 pt.
+	repeat with placement in {{availableW, 0}, {W - 2 * padX, 21}}
+		set {roomW, extraH} to contents of placement
+		repeat with candidate in {headers, compactHeaders}
+			repeat with sz in {12, 11, 10.5, 10}
+				set fontSize to contents of sz
+				set {widths, blockW} to my columnWidths(contents of candidate, probe, fontSize)
+				if blockW is 0 or blockW ≤ roomW then return {contents of candidate, widths, fontSize, blockW, extraH}
+			end repeat
+		end repeat
 	end repeat
-	return {headers, widths, fontSize, blockW, 18}
+	return {compactHeaders, widths, fontSize, blockW, extraH}
 end headerLayout
 
 on agentHeader(r, hdr, widths, fontSize, blockW, extraH)
@@ -1377,8 +1453,6 @@ on agentHeader(r, hdr, widths, fontSize, blockW, extraH)
 		badge's setBorderColor:sec
 		badge's setBorderWidth:0.8
 		set planField to my mkLabel(v, |plan| of hdr, 11, wMed, lab, badgeX + 3, nameY + 6, badgeW - 6, 14, current application's NSTextAlignmentCenter, false)
-		planField's setLineBreakMode:(current application's NSLineBreakByTruncatingTail)
-		planField's setMaximumNumberOfLines:1
 		set planY to my alignBaseline(planField, badgeX + 3, baselineY)
 		badge's setFrameOrigin:{badgeX, planY - 2}
 		planField's setToolTip:(|plan| of hdr)
@@ -1386,9 +1460,10 @@ on agentHeader(r, hdr, widths, fontSize, blockW, extraH)
 	set ageY to 5
 	if separateAge then set ageY to 0
 	if hasCosts then
-		set tipText to item 3 of parts
-		if item 2 of parts is not "" then set tipText to item 1 of parts & " / " & tipText
-		if item 4 of parts is not "" then set tipText to tipText & " " & item 4 of parts
+		set fullParts to |fullFigures| of hdr
+		set tipText to item 3 of fullParts
+		if item 2 of fullParts is not "" then set tipText to item 1 of fullParts & " / " & tipText
+		if item 4 of fullParts is not "" then set tipText to tipText & " " & item 4 of fullParts
 		set tipText to tipText & linefeed & my tr("cost_tip")
 		set edgeX to W - padX
 		repeat with i from 4 to 1 by -1
@@ -1456,7 +1531,9 @@ on buildMenu()
 			set big to my mkLabel(v, my pctText(|remaining| of r), 36, wSemi, my stateText(stv), padX - 2, 20, 140, 44, alignL, true)
 			big's sizeToFit()
 			set bw to my rectW(big's frame())
-			my mkLabel(v, my tr("remaining"), 13, wMed, sec, padX - 2 + bw + 2, 24, 40, 17, alignL, false)
+			set besideX to padX + bw
+			set besideField to my mkLabel(v, my tr("remaining"), 13, wMed, sec, besideX, 24, 40, 17, alignL, false)
+			set besideW to (besideField's intrinsicContentSize())'s width as real
 			-- small signed pace delta above the "left" label (only when the window has a pace)
 			set heroPace to -1
 			try
@@ -1466,13 +1543,16 @@ on buildMenu()
 				set heroDelta to (|remaining| of r) - heroPace
 				set deltaCol to sec
 				if (round heroDelta rounding as taught in school) < 0 then set deltaCol to my toneFor("warnT", curDark)
-				my mkLabel(v, my deltaText(heroDelta), 11, wSemi, deltaCol, padX - 2 + bw + 2, 40, 50, 14, alignL, true)
+				set besideField to my mkLabel(v, my deltaText(heroDelta), 11, wSemi, deltaCol, besideX, 40, 50, 14, alignL, true)
+				set deltaW to (besideField's intrinsicContentSize())'s width as real
+				if deltaW > besideW then set besideW to deltaW
 			end if
+			set whoX to besideX + besideW + 4
 			set who to (|agent| of r)
 			if (|sub| of r) is not "" then set who to who & " " & (|sub| of r)
 			my mkRect(v, my tone(|key| of r), W - padX - 8, 47, 8, 8, 4)
-			my mkLabel(v, who & " · " & my windowText(|label| of r), 13, wMed, lab, padX + 100, 42, innerW - 100 - 12, 17, alignR, false)
-			set tf to my mkLabel(v, "", 11, wReg, sec, padX + 100, 26, innerW - 100, 14, alignR, true)
+			my mkLabel(v, who & " · " & my windowText(|label| of r), 13, wMed, lab, whoX, 42, W - padX - 12 - whoX, 17, alignR, false)
+			set tf to my mkLabel(v, "", 11, wReg, sec, whoX, 26, W - padX - whoX, 14, alignR, true)
 			set end of resetLabels to {tf, r}
 			my mkBar(v, padX, 8, innerW, 10, |remaining| of r, |pace| of r, |key| of r, stv)
 			my addViewItem(v)
@@ -1511,7 +1591,7 @@ on buildMenu()
 			else
 				set stv to |state| of r
 				set v to my mkView(38)
-				my mkLabel(v, my pctText(|remaining| of r), 15, wSemi, my stateText(stv), padX - 4, 6, 46, 20, alignR, true)
+				my mkLabel(v, my pctText(|remaining| of r), 15, wSemi, my stateText(stv), 2, 6, padX + 40, 20, alignR, true)
 				set cx to padX + 52
 				set cw to W - padX - cx
 				my mkLabel(v, my windowText(|label| of r), 12, wReg, lab, cx, 18, 80, 16, alignL, false)
@@ -1532,6 +1612,7 @@ on buildMenu()
 	end if
 	my updateMenuTiming()
 	theMenu's addItem:(my iconMenuItem())
+	my addChoice(theMenu, my tr("cost_analysis"), "toggleCosts:", "costAnalysis", my costsEnabled())
 	theMenu's addItem:(my languageMenuItem())
 	set refreshItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("refresh")) action:"refreshNow:" keyEquivalent:"r"
 	refreshItem's setTarget:me

@@ -10,6 +10,7 @@ property WARN_FLOOR : 15
 property CRIT_FLOOR : 5
 property CODEX_TIMEOUT : 20
 property AGY_TIMEOUT : 60
+property costAnalysisOverride : missing value -- tests only: overrides the app's costAnalysis pref
 property PATH_PREFIX : "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH "
 
 on run argv
@@ -878,11 +879,22 @@ on planDetails(agentName, planName, priceOverride, chargedTime)
 	return {|plan|:planName, |subscription_usd|:subUSD}
 end planDetails
 
+-- The menu's Cost analysis switch. When off, logs are not scanned and only plan names are added.
+on costAnalysisOn(prefs)
+	if costAnalysisOverride is not missing value then return costAnalysisOverride
+	try
+		set prefValue to prefs's objectForKey:"costAnalysis"
+		if prefValue is not missing value then return (prefValue's boolValue()) as boolean
+	end try
+	return true
+end costAnalysisOn
+
 on addCosts(rowList, nowE, cdir, homePath)
 	set prefs to missing value
 	try
 		set prefs to current application's NSUserDefaults's standardUserDefaults()'s persistentDomainForName:"local.usagebar.UsageBar"
 	end try
+	set analysisOn to my costAnalysisOn(prefs)
 	set seenAgents to {}
 	repeat with i from 1 to count of rowList
 		set r to item i of rowList
@@ -903,6 +915,7 @@ on addCosts(rowList, nowE, cdir, homePath)
 				if (my nowEpoch()) - nowE < 40 then
 					if ag is "Claude" then set planName to my claudePlan()
 					try
+						if not analysisOn then error "off"
 						set scan to my scanUsage(ag, homePath, cdir, startE, nowE, 8)
 						if ag is "Codex" and planName is "" then set planName to my validPlan(|log_plan| of scan)
 						set costs to {|api_usd|:|api_usd| of scan, |lower_bound|:|lower_bound| of scan, |calculating|:|calculating| of scan}
@@ -911,7 +924,11 @@ on addCosts(rowList, nowE, cdir, homePath)
 					set |calculating| of costs to true
 				end if
 				set details to my planDetails(ag, planName, priceOverride, charged)
-				set item i of rowList to details & costs & {|period_start|:startE} & r
+				if analysisOn then
+					set item i of rowList to details & costs & {|period_start|:startE} & r
+				else
+					set item i of rowList to {|plan|:|plan| of details} & r
+				end if
 			end try
 		end if
 	end repeat
@@ -1087,6 +1104,8 @@ sub fields {
     }
     return \\%h;
 }
+# Agy's Claude / GPT group has its own quota. Agy accounting covers Gemini only.
+my $other_quota = qr/^(?:claude|gpt)-/;
 sub scan_db {
     my ($path,$f) = @_;
     require DBI;
@@ -1117,10 +1136,10 @@ sub scan_db {
         my ($in,$out,$unknown,$read) = counts(@$u{2,3,4,5});
         next unless $in+$out+$unknown+$read;
         my $t = shift @{$timestamps{$call->{4}}};
+        my $model = $call->{19} // '';
+        next if $model =~ $other_quota; # After the shift, so later calls keep their own times.
         if (!$t) { $f->{model} = '?'; next }
         next if $t < $since;
-        my $model = $call->{19} // '';
-        $model =~ s/-(low|medium|high|xhigh)$// if $model =~ /^claude-/;
         $model = '?' unless exists $prices{$model};
         my $id = sha256_hex($path,':',$idx);
         push @{$f->{events}}, join(' ', $t,$id,$model,$in,0,0,$read,$out);
@@ -1153,6 +1172,7 @@ sub restore {
             my @bad = split /,/, $f->{incomplete};
             $f->{incomplete} = {map { $_=>1 } grep { $_ >= $since } @bad};
         } elsif ($_ >= $since) {
+            next if $agy && (split)[2] =~ $other_quota; # Saved before these were left out.
             push @{$f->{events}}, $_;
         }
     }

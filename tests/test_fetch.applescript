@@ -232,6 +232,22 @@ on testAccounting(f, tmp, root)
 	do shell script "/usr/bin/perl -e 'print 100000, chr(10), chr(65) x 1000000' > " & quoted form of (tmp & "/agy-plan")
 	my check("oversized cached tier cannot hide quota", f's agyPlan(tmp, 100001, false) is "", true)
 
+	set savedOverride to f's costAnalysisOverride
+	set offDir to tmp & "/switch"
+	do shell script "mkdir " & quoted form of offDir
+	set planRow to {|plan|:"prolite"} & f's makeRow("Codex", "7d", 25, 0, 0, 0)
+	set f's costAnalysisOverride to false
+	set offRow to item 1 of (f's addCosts({planRow}, f's nowEpoch(), offDir, offDir))
+	set noCosts to {|api_usd|:"none", |subscription_usd|:"none", |calculating|:"none"}
+	set scanCheck to "test -e " & quoted form of (offDir & "/Codex-tokens-v2") & " && echo scanned || echo skipped"
+	my check("analysis off keeps the plan without scanning", {|plan| of offRow, |api_usd| of (offRow & noCosts), |subscription_usd| of (offRow & noCosts), |calculating| of (offRow & noCosts), do shell script scanCheck}, {"Pro 100", "none", "none", "none", "skipped"})
+	set f's costAnalysisOverride to true
+	set onRow to item 1 of (f's addCosts({planRow}, f's nowEpoch(), offDir, offDir))
+	my check("analysis on scans", {|plan| of onRow, |api_usd| of onRow, |calculating| of onRow, do shell script scanCheck}, {"Pro 100", 0, false, "scanned"})
+	set f's costAnalysisOverride to missing value
+	my check("analysis defaults to on", {f's costAnalysisOn(missing value), f's costAnalysisOn(current application's NSDictionary's dictionary()), f's costAnalysisOn(current application's NSDictionary's dictionaryWithObject:false forKey:"costAnalysis")}, {true, true, false})
+	set f's costAnalysisOverride to savedOverride
+
 	set claudeDir to tmp & "/.claude/projects/test/nested"
 	set codexDir to tmp & "/.codex/sessions/2026/01/01"
 	do shell script "mkdir -p " & quoted form of claudeDir & " " & quoted form of codexDir
@@ -328,7 +344,7 @@ $db->do('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)');
 $db->do('PRAGMA wal_checkpoint(TRUNCATE)');
 sub blob { pack('CC',$_[0]*8+2,length($_[1])).$_[1] }
 my $n=0;
-for my $model ('gemini-4-neon','claude-sonnet-5-5-high','gemini-4-neon-d') {
+for my $model ('gemini-4-neon','claude-unlisted-high','gemini-4-neon-d') {
     my $u=pack('C*',16,10,24,5,40,2,72,3,80,2);
     my $ts=pack('C*',8,100+ ++$n);
     my $call=blob(4,$u).pack('CCC',154,1,length($model)).$model;
@@ -342,7 +358,7 @@ POSIX::_exit(0);"
 	set hashCmd to "cd " & quoted form of dbDir & " && test -s fixture.db-wal && /usr/bin/shasum -a 256 *"
 	set beforeHash to do shell script hashCmd
 	set scan to f's scanUsage("Agy", tmp, tmp, 101, 102, 5)
-	my check("WAL calls, mirrored protobuf, thinking, effort suffix and timestamps", {|api_usd| of scan, |lower_bound| of scan}, {0.0001755, false})
+	my check("WAL calls, mirrored protobuf, thinking, timestamps and Gemini only", {|api_usd| of scan, |lower_bound| of scan}, {0.0001053, false})
 	set scan to f's scanUsage("Agy", tmp, tmp, 101, 103, 5)
 	my check("Neon-d unpriced", |lower_bound| of scan, true)
 	my check("read-only including WAL and SHM", do shell script hashCmd, beforeHash)

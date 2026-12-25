@@ -157,6 +157,116 @@ on checkColumns(ui, secondLine, aPlan)
 	end repeat
 end checkColumns
 
+on testCostSwitch(ui)
+	set savedRows to ui's usageRows
+	set ui's usageRows to {{|agent|:"Claude", |group|:"Claude", |key|:"claude", |sub|:"", |label|:"7d", |remaining|:8, |reset|:3000, |reset_expired|:false, |age|:0, |state|:"crit", |pace|:50, |plan|:"Pro", |calculating|:false, |lower_bound|:false, |api_usd|:114.39, |subscription_usd|:2.82}}
+	repeat with isOn in {true, false}
+		set ui's costsOverride to contents of isOn
+		ui's buildMenu()
+		set switchItem to ui's theMenu's itemWithTitle:"Cost analysis"
+		my check("cost switch keeps plan and quota", {(switchItem's |state|()) as integer is 1, my menuText(ui) contains "$114.39", my menuText(ui) contains "x40.5", my menuText(ui) contains "Pro", my menuText(ui) contains "8%"}, {contents of isOn, contents of isOn, contents of isOn, true, true})
+	end repeat
+	set ui's costsOverride to true
+	set ui's usageRows to savedRows
+	ui's buildMenu()
+end testCostSwitch
+
+on testExtremeText(ui)
+	repeat with example in {{"≥$1,234,567.89", "≥$1.23M"}, {"$9,999.99", "$9,999.99"}, {"$12,345.67", "$12.3K"}, {"$999,999.99", "$999K"}, {"x1,000,000,000.0", "x1.00B"}, {"$1,000,000,000,000.00", "$1.00T"}, {"x1,234,567,890,123,456.0", "x999T+"}, {"–", "–"}, {"", ""}}
+		my check("compact figure", ui's compactFigure(item 1 of example), item 2 of example)
+	end repeat
+	set savedRows to ui's usageRows
+	set sharedFields to {|label|:"7d", |remaining|:8, |reset|:3000, |reset_expired|:false, |age|:900000, |state|:"crit", |pace|:50, |calculating|:false, |lower_bound|:true, |error|:"", |error_detail|:""}
+	repeat with planName in {"Pro", "An unusually long subscription plan name that keeps going"}
+		set claudeRow to {|agent|:"Claude", |group|:"Claude", |key|:"claude", |sub|:"", |plan|:contents of planName, |api_usd|:9.9999999999999E+11, |subscription_usd|:9.876543210987E+11} & sharedFields
+		set codexRow to {|agent|:"Codex", |group|:"Codex", |key|:"codex", |sub|:"", |plan|:"Pro 100", |api_usd|:9.9999999999999E+11, |subscription_usd|:0.01} & sharedFields
+		set agyRow to {|agent|:"Agy", |group|:"agy Gemini", |key|:"agy", |sub|:"Gemini", |plan|:"AI Ultra 20x", |api_usd|:144.44, |subscription_usd|:3.28} & sharedFields
+		set brokenRow to {|state|:"error", |label|:"5h", |remaining|:-1, |error|:"cli_error", |error_detail|:"line one" & linefeed & "line two that goes on far past the right edge of the menu"} & codexRow
+		set ui's usageRows to {claudeRow, codexRow, brokenRow, agyRow}
+		ui's buildMenu()
+		my check("huge figures shorten and stay legible", {(my headerField(ui, 1, "≥$999B")'s |font|()'s pointSize() as real) ≥ 10, my rightEdge(my headerField(ui, 2, "≥x99.9T"))}, {true, 306})
+		my check("full figures stay in the tooltip", (my headerField(ui, 1, "≥$999B")'s toolTip() as text) contains "≥$999,999,999,999.99 / $987,654,321,098.70", true)
+		set problems to {}
+		set labelCount to 0
+		repeat with menuItem in (ui's theMenu's itemArray() as list)
+			set itemView to menuItem's view()
+			if itemView is not missing value then
+				set {foundProblems, foundCount} to my textProblems(itemView)
+				set problems to problems & foundProblems
+				set labelCount to labelCount + foundCount
+			end if
+		end repeat
+		my check("labels stay on one line, inside their view and apart", {problems, labelCount > 20}, {{}, true})
+	end repeat
+	-- Ordinary figures, including the widest percentage, must never be cut.
+	repeat with languageCode in {"en", "ko"}
+		set ui's languageOverride to contents of languageCode
+		repeat with quota in {0, 8, 100}
+			set ordinaryRow to {|remaining|:contents of quota, |plan|:"Max 20x", |api_usd|:1273.99, |subscription_usd|:23, |age|:0} & agyRow
+			set ui's usageRows to {ordinaryRow, {|sub|:"Claude / GPT", |group|:"agy Claude/GPT", |label|:"5h"} & ordinaryRow}
+			ui's buildMenu()
+			set cutLabels to {}
+			repeat with menuItem in (ui's theMenu's itemArray() as list)
+				set itemView to menuItem's view()
+				if itemView is not missing value then set cutLabels to cutLabels & my cutText(itemView)
+			end repeat
+			my check("ordinary labels are not cut", cutLabels, {})
+		end repeat
+	end repeat
+	set ui's languageOverride to "en"
+	set ui's usageRows to savedRows
+	ui's buildMenu()
+end testExtremeText
+
+on cutText(parentView)
+	set cutLabels to {}
+	repeat with childView in (parentView's subviews() as list)
+		if (childView's isKindOfClass:(current application's NSTextField)) as boolean then
+			if ((childView's intrinsicContentSize())'s width as real) > (current application's NSWidth(childView's frame()) as real) then set end of cutLabels to childView's stringValue() as text
+		else
+			set cutLabels to cutLabels & my cutText(childView)
+		end if
+	end repeat
+	return cutLabels
+end cutText
+
+-- The area the text covers, less 1 pt of line padding above and below.
+on inkRect(fieldView)
+	set fieldFrame to fieldView's frame()
+	set fieldW to current application's NSWidth(fieldFrame) as real
+	set inkW to (fieldView's intrinsicContentSize())'s width as real
+	if inkW > fieldW then set inkW to fieldW
+	set inkX to current application's NSMinX(fieldFrame) as real
+	if (fieldView's alignment() as integer) is (current application's NSTextAlignmentRight as integer) then set inkX to inkX + fieldW - inkW
+	return current application's NSMakeRect(inkX, (current application's NSMinY(fieldFrame) as real) + 1, inkW, (current application's NSHeight(fieldFrame) as real) - 2)
+end inkRect
+
+on textProblems(parentView)
+	set problems to {}
+	set labelCount to 0
+	set seenFields to {}
+	repeat with childView in (parentView's subviews() as list)
+		if (childView's isKindOfClass:(current application's NSTextField)) as boolean then
+			set txt to childView's stringValue() as text
+			if txt is not "" and not (childView's isHidden() as boolean) then
+				if txt contains linefeed or (childView's maximumNumberOfLines() as integer) is not 1 or (childView's lineBreakMode() as integer) is not (current application's NSLineBreakByTruncatingTail as integer) then set end of problems to "wraps: " & txt
+				set fieldFrame to childView's frame()
+				if (current application's NSMinX(fieldFrame) as real) < 0 or (current application's NSMaxX(fieldFrame) as real) > (current application's NSWidth(parentView's |bounds|()) as real) then set end of problems to "outside: " & txt
+				repeat with otherField in seenFields
+					if (current application's NSIntersectsRect(my inkRect(childView), my inkRect(otherField))) as boolean then set end of problems to "overlaps: " & txt & " | " & (otherField's stringValue() as text)
+				end repeat
+				set end of seenFields to contents of childView
+				set labelCount to labelCount + 1
+			end if
+		else
+			set {foundProblems, foundCount} to my textProblems(childView)
+			set problems to problems & foundProblems
+			set labelCount to labelCount + foundCount
+		end if
+	end repeat
+	return {problems, labelCount}
+end textProblems
+
 on testHeaderColumns(ui)
 	set savedRows to ui's usageRows
 	set sharedFields to {|label|:"7d", |reset|:3000, |reset_expired|:false, |age|:0, |state|:"ok", |sub|:"", |pace|:-1, |calculating|:false, |lower_bound|:false}
@@ -226,6 +336,7 @@ on runCacheTests(ui, tempDir, fm)
 	set ui's languageOverride to "en"
 	set ui's styleOverride to "lowest"
 	set ui's paceDeltaOverride to true
+	set ui's costsOverride to true
 	set ui's nowOverride to 1010
 	set ui's uptimeOverride to 1010
 	set ui's theMenu to current application's NSMenu's alloc()'s init()
@@ -326,6 +437,8 @@ on runCacheTests(ui, tempDir, fm)
 	set ui's languageOverride to "en"
 	set ui's nowOverride to 1010
 	my testHeaderColumns(ui)
+	my testExtremeText(ui)
+	my testCostSwitch(ui)
 
 	-- These JSON documents have equal lengths and all writes reuse the same mtime.
 	my writeCache(cacheFile, "{\"updated\":1011,\"rows\":[" & legacyRow & "]}", badStamp - 1)
@@ -492,7 +605,7 @@ on run
 	my check("default style", ui's iconStyle() is in {"vbars", "hbars", "lowest", "agent"}, true)
 
 	-- absent agents are hidden
-	set split to ui's splitRows({{|agent|:"Claude", |label|:"7d", |remaining|:50, |absent|:false}, {|agent|:"Agy", |remaining|:-1, |absent|:true}, {|agent|:"Codex", |label|:"7d", |remaining|:70}})
+	set split to ui's splitRows({{|agent|:"Claude", |key|:"claude", |label|:"7d", |remaining|:50, |absent|:false}, {|agent|:"Agy", |remaining|:-1, |absent|:true}, {|agent|:"Codex", |key|:"codex", |label|:"7d", |remaining|:70}})
 	my check("kept rows", count of item 1 of split, 2)
 	my check("absent names", item 2 of split, {"Agy"})
 	set ui's absentAgents to {"Agy"}
@@ -506,12 +619,12 @@ on run
 	set wideRows to {{|agent|:"Claude", |label|:"5h", |remaining|:2, |pace|:90, |state|:"crit", |key|:"claude"}, ¬
 		{|agent|:"Claude", |label|:"7d", |remaining|:30, |pace|:18, |state|:"ok", |key|:"claude"}, ¬
 		{|agent|:"Agy", |sub|:"Gemini", |label|:"7d", |remaining|:90, |pace|:98, |state|:"warn", |key|:"agy"}, ¬
-		{|agent|:"Agy", |sub|:"Claude / GPT", |label|:"7d", |remaining|:80, |pace|:75, |state|:"ok", |key|:"agy2"}, ¬
+		{|agent|:"Agy", |sub|:"Claude / GPT", |label|:"7d", |remaining|:8, |pace|:44, |state|:"warn", |key|:"agy2"}, ¬
 		{|agent|:"Agy", |sub|:"Gemini", |label|:"5h", |remaining|:10, |pace|:100, |state|:"warn", |key|:"agy"}}
 	set ui's usageRows to wideRows
 	my check("window minutes", {ui's windowMinutes("5h"), ui's windowMinutes("7d"), ui's windowMinutes("x")}, {300, 10080, 0})
 	my check("widest Claude is weekly", ui's widestIndex("Claude"), 2)
-	my check("widest Agy tie -> lowest", ui's widestIndex("Agy"), 4)
+	my check("Agy summary uses Gemini, not a lower Claude / GPT", ui's widestIndex("Agy"), 3)
 	my check("widest missing agent", ui's widestIndex("Codex"), 0)
 	my check("lowest overall ignores shorter windows", ui's lowestIndex(""), 2)
 	set ui's usageRows to wideRows & {{|agent|:"Codex", |label|:"90m", |remaining|:20, |pace|:20, |state|:"ok", |key|:"codex"}}
@@ -523,8 +636,8 @@ on run
 	set ui's paceDeltaOverride to false
 	set ui's usageRows to wideRows
 	my check("lowest absolute title", ((ui's percentTitle("lowest", false))'s |string|()) as text, "● 30%")
-	my check("selected absolute title", ((ui's percentTitle("agent", false))'s |string|()) as text, "● 80%")
-	my check("tooltip uses absolute remaining with setting off", ui's titleTooltip("agent"), "Claude 30% left · Codex – · Agy 80% left")
+	my check("selected absolute title", ((ui's percentTitle("agent", false))'s |string|()) as text, "▲ 90%")
+	my check("tooltip uses absolute remaining with setting off", ui's titleTooltip("agent"), "Claude 30% left · Codex – · Agy 90% left")
 	set iconMenu to (ui's iconMenuItem())'s submenu()
 	set paceItem to iconMenu's itemAtIndex:6
 	my check("pace checkbox after Color icon", {((iconMenu's itemAtIndex:5)'s title()) as text, (paceItem's title()) as text}, {"Color icon", "Show vs. pace"})
@@ -543,7 +656,7 @@ on run
 	my check("overall hero stays absolute", ui's heroIndex(), {2, "Tightest limit"})
 	set ui's styleOverride to "agent"
 	my check("Agy delta picks Gemini weekly", ui's percentSelection("agent", true), {3, -8})
-	my check("agent hero stays absolute", ui's heroIndex(), {4, "Selected agent"})
+	my check("agent hero stays absolute", ui's heroIndex(), {3, "Selected agent"})
 	set ui's agentOverride to "Claude"
 	my check("selected delta title", ((ui's percentTitle("agent", false))'s |string|()) as text, "● +12%p")
 	my check("selected delta tooltip", ui's titleTooltip("agent"), "Claude 12%p ahead of pace")
@@ -560,8 +673,8 @@ on run
 	my check("selected delta fallback ignores shorter known pace", ((ui's percentTitle("agent", false))'s |string|()) as text, "● 30%")
 	my check("overall delta fallback stays absolute", ((ui's percentTitle("lowest", false))'s |string|()) as text, "● 30%")
 	my check("fallback tooltip stays absolute", ui's titleTooltip("lowest"), "Claude 30% left")
-	set ui's usageRows to (ui's usageRows) & {item 4 of wideRows}
-	my check("known pace beats lower absolute with unknown pace", ui's percentSelection("lowest", true), {3, 5})
+	set ui's usageRows to (ui's usageRows) & {item 3 of wideRows, item 4 of wideRows}
+	my check("known pace beats lower absolute with unknown pace", ui's percentSelection("lowest", true), {3, -8})
 	set ui's usageRows to {{|agent|:"Claude", |label|:"7d", |remaining|:5, |pace|:12, |state|:"crit", |key|:"claude"}}
 	set criticalTitle to ui's percentTitle("lowest", true)
 	set numberColor to criticalTitle's attribute:foregroundKey atIndex:2 effectiveRange:(missing value)
@@ -616,7 +729,7 @@ on run
 	set englishChoices to (langItem's submenu())'s itemArray() as list
 	my check("English language choices", {((item 1 of englishChoices)'s title()) as text, ((item 2 of englishChoices)'s title()) as text, ((item 3 of englishChoices)'s title()) as text}, {"Automatic (System)", "English", "한국어"})
 	my check("English checkmark", ((item 2 of englishChoices)'s |state|()) as integer, 1)
-	my check("English tooltip", ui's barsTooltip(), "Claude 30% left · Codex – · Agy 80% left")
+	my check("English tooltip", ui's barsTooltip(), "Claude 30% left · Codex – · Agy 90% left")
 
 	set ui's languageOverride to "ko"
 	my check("Korean labels", {ui's windowText("5h"), ui's windowText("7d")}, {"5시간", "주간"})
@@ -628,7 +741,7 @@ on run
 	set koreanChoices to (langItem's submenu())'s itemArray() as list
 	my check("Korean language choices", {((item 1 of koreanChoices)'s title()) as text, ((item 2 of koreanChoices)'s title()) as text, ((item 3 of koreanChoices)'s title()) as text}, {"자동 (시스템)", "English", "한국어"})
 	my check("Korean checkmark", ((item 3 of koreanChoices)'s |state|()) as integer, 1)
-	my check("Korean tooltip", ui's barsTooltip(), "Claude 30% 남음 · Codex – · Agy 80% 남음")
+	my check("Korean tooltip", ui's barsTooltip(), "Claude 30% 남음 · Codex – · Agy 90% 남음")
 	my check("Korean pace option", (((((ui's iconMenuItem())'s submenu())'s itemAtIndex:6)'s title()) as text), "페이스 대비 표시")
 	my check("Korean pace tooltip", ui's titleTooltip("lowest"), "Agy 페이스보다 8%p 초과 사용")
 	my check("Korean ahead and on pace", {ui's deltaDescription(12), ui's deltaDescription(0)}, {"페이스보다 12%p 여유", "페이스와 동일"})
