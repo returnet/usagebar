@@ -39,7 +39,7 @@ Icon and summary values use each agent's longest available quota window, measure
 
 Menus pass no gesture events to a script, so `trackPointer:` checks the mouse button 20 times a second while the menu is open and hands it to `pointerStep`. A press that stays in one panel for `DRAG_HOLD` seconds starts a drag. `floatingCopy` puts a see-through picture of the panel in a window above the menu, and `followPointer` moves it at 60 Hz. The neighbour's menu item moves to the other side of the dragged one, and `endDrag` saves the order. Hidden and absent agents keep their places.
 
-The Boolean `paceDelta` preference defaults to false. **Show vs. pace** is enabled for **Lowest %** and **Top agent %**. With it enabled, the icon picks the smallest unrounded `remaining - pace` among eligible rows with known pace, then rounds for display. If no eligible row has a pace, the icon displays absolute remaining. The summary continues to use absolute remaining.
+The Boolean `paceDelta` preference defaults to false. **Show vs. pace** is enabled for **Lowest %** and **Top agent %**. With it enabled, the icon picks the smallest unrounded `remaining - pace` among eligible rows with known pace, then rounds for display. If no eligible row has a pace, the icon displays absolute remaining. The summary shows the same row as the icon (`heroIndex` uses `percentSelection`), always with its absolute remaining.
 
 ### Cache schema
 

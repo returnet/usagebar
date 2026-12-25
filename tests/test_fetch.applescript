@@ -229,7 +229,7 @@ on run argv
 			return snapshotPath & ".app"
 		end claudeAppData
 
-		on codexLive()
+		on codexLive(codexCmd)
 			if failCodex then error "fixture failure"
 			return codexLiveLimits
 		end codexLive
@@ -303,13 +303,8 @@ on run argv
 	do shell script "rm -rf " & quoted form of fixtureDir
 
 	my check("deadline preserves command output", f's runWithDeadline("printf ok", 5), "ok")
-	set deadlineStatus to 0
 	set deadlineStart to f's nowEpoch()
-	try
-		f's runWithDeadline("trap '' TERM; /bin/sleep 15 | /bin/cat", 1)
-	on error number errNum
-		set deadlineStatus to errNum
-	end try
+	set deadlineStatus to my deadlineExit(f, "trap '' TERM; /bin/sleep 15 | /bin/cat", 1)
 	my check("TERM-resistant command times out", deadlineStatus, 143)
 	my check("TERM-resistant pipeline ends before natural exit", (f's nowEpoch()) - deadlineStart < 12, true)
 
@@ -321,7 +316,9 @@ on run argv
 end run
 
 on writeFixture(filePath, fixtureText)
-	do shell script "printf %s " & quoted form of fixtureText & " > " & quoted form of filePath
+	-- Not atomic, so an existing file keeps its permissions and identity.
+	set written to (current application's NSString's stringWithString:fixtureText)'s writeToFile:filePath atomically:false encoding:(current application's NSUTF8StringEncoding) |error|:(missing value)
+	if not (written as boolean) then error "Could not write fixture " & filePath
 end writeFixture
 
 on creditEvent(percent, hasCredits, total)
@@ -444,7 +441,6 @@ print {$out} sha256_hex($body), chr(10), $body;"
 	my writeFixture(rollout, ctx & regular & impossibleUsage)
 	set scan to f's scanUsage("Codex", tmp, tmp, 100, 103, 5)
 	my check("cached count above input marks bound", {|api_usd| of scan, |lower_bound| of scan}, {0.5422, true})
-	my writeFixture(rollout, ctx & regular)
 	-- 100k uncached sol input is $0.20. Only the request below 100%, and the one without credits, count.
 	my writeFixture(rollout, ctx & my creditEvent("99.0", "true", 11) & my creditEvent("100.0", "true", 12) & my creditEvent("100.0", "false", 13))
 	my writeFixture(codexDir & "/rollout-b.jsonl", "")
@@ -496,7 +492,9 @@ POSIX::_exit(0);"
 	my check("conversation in both CLI and app counted once", |api_usd| of (f's scanUsage("Agy", tmp, tmp, 101, 102, 5)), 0.0001053)
 	do shell script "cd " & appDir & " && for x in '' -wal -shm; do mv fixture.db$x app.db$x; done"
 	my check("app conversation added", |api_usd| of (f's scanUsage("Agy", tmp, tmp, 101, 102, 5)), 0.0002106)
-	do shell script "rm -r " & appDir
+	do shell script "cp " & appDir & "/app.db* " & quoted form of dbDir
+	my check("app conversation copied to the CLI folder counted once", |api_usd| of (f's scanUsage("Agy", tmp, tmp, 101, 102, 5)), 0.0002106)
+	do shell script "rm " & quoted form of dbDir & "/app.db*; rm -r " & appDir
 
 	set fakeBin to tmp & "/probe"
 	do shell script "mkdir " & quoted form of fakeBin
@@ -611,32 +609,27 @@ on testCollectorProcesses(f, root)
 	do shell script "rm -rf " & quoted form of tmpDir
 end testCollectorProcesses
 
+-- 0 on success, otherwise the error number
+on deadlineExit(f, cmd, timeoutSec)
+	try
+		f's runWithDeadline(cmd, timeoutSec)
+	on error number errNum
+		return errNum
+	end try
+	return 0
+end deadlineExit
+
 on testDeadlines(f, tempHome)
 	set pidFile to quoted form of (tempHome & "/helper.pid")
 	set startedAt to f's nowEpoch()
-	set exitCode to 0
-	try
-		f's runWithDeadline("/bin/sleep 12 & echo $! > " & pidFile & "; exit 0", 1)
-	on error number errNum
-		set exitCode to errNum
-	end try
+	set exitCode to my deadlineExit(f, "/bin/sleep 12 & echo $! > " & pidFile & "; exit 0", 1)
 	my check("open stdout after parent exit times out", exitCode, 143)
 	my check("open stdout respects deadline", (f's nowEpoch()) - startedAt < 6, true)
 	set helperState to do shell script "helper=$(cat " & pidFile & ") && if kill -0 \"$helper\" 2>/dev/null; then echo alive; else echo gone; fi"
 	my check("stdout-holding grandchild is gone", helperState, "gone")
-	set exitCode to 0
-	try
-		f's runWithDeadline("/usr/bin/perl -e 'print q(x) x 1048577'", 5)
-	on error number errNum
-		set exitCode to errNum
-	end try
+	set exitCode to my deadlineExit(f, "/usr/bin/perl -e 'print q(x) x 1048577'", 5)
 	my check("oversized output fails", exitCode, 65)
-	set exitCode to 0
-	try
-		f's runWithDeadline("printf failed; exit 42", 5)
-	on error number errNum
-		set exitCode to errNum
-	end try
+	set exitCode to my deadlineExit(f, "printf failed; exit 42", 5)
 	my check("child status survives stdout capture", exitCode, 42)
 end testDeadlines
 
@@ -704,13 +697,13 @@ on testLiveServer(f, tempHome)
 	set closedPath to tempHome & "/closed"
 	my writeFixture(replyPath, replyStart & "10080" & replyEnd)
 	my writeFixture(modePath, "delayed")
-	set lims to f's codexLive()
+	set lims to f's codexLive("codex")
 	set rows to f's codexRowsFromLimits(lims, 0)
 	my check("delayed top-level numeric RPC reply", |remaining| of item 1 of rows, 69)
 	my check("client closes stdin on reply", my trimFixture(f, closedPath), "delayed")
 	repeat with modeName in {"nonzero", "error", "empty", "partial"}
 		my writeFixture(modePath, contents of modeName)
-		my check("live rejects " & modeName, f's codexLive() is missing value, true)
+		my check("live rejects " & modeName, f's codexLive("codex") is missing value, true)
 		if (contents of modeName) is in {"error", "nonzero"} then my check("server reached EOF for " & modeName, my trimFixture(f, closedPath), contents of modeName)
 	end repeat
 	my writeFixture(modePath, "ok")

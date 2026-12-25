@@ -79,6 +79,8 @@ on compileBundle(projectDir, stagedPath)
 	if (bundleInfo's objectForKey:"CFBundleIconName") is not missing value then
 		my runCommand("/usr/bin/plutil", {"-remove", "CFBundleIconName", plistPath})
 	end if
+	-- osascript saves a writable script back after each run, which would break the signature.
+	my runCommand("/bin/chmod", {"a-w", contentsPath & "/Resources/fetch.scpt"})
 	my runCommand("/usr/bin/codesign", {"--force", "--deep", "--sign", "-", stagedPath})
 	my verifyBundle(stagedPath)
 end compileBundle

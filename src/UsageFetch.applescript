@@ -42,31 +42,27 @@ end run
 -- Agents switched off in the menu are not read at all.
 on collectRows(nowE)
 	set hiddenNames to my hiddenAgents()
-	set {claudeList, codexList, agyList} to {{}, {}, {}}
-	if "Claude" is not in hiddenNames then
-		try
-			set claudeList to my claudeLiveRows(nowE)
-			if claudeList is {} then set claudeList to my claudeStoredRows(nowE)
-		on error
-			set claudeList to {my errorRow("Claude", "read_failed", "")}
-		end try
-	end if
-	if "Codex" is not in hiddenNames then
-		try
-			set codexList to my codexRows(nowE, true)
-		on error
-			set codexList to {my errorRow("Codex", "read_failed", "")}
-		end try
-	end if
-	if "Agy" is not in hiddenNames then
-		try
-			set agyList to my agyRows(nowE)
-		on error
-			set agyList to {my errorRow("agy", "read_failed", "")}
-		end try
-	end if
-	return claudeList & codexList & agyList
+	set rowList to {}
+	repeat with nameRef in {"Claude", "Codex", "agy"}
+		set agentName to contents of nameRef
+		if agentName is not in hiddenNames then
+			try
+				set rowList to rowList & my agentRows(agentName, nowE)
+			on error
+				set end of rowList to my errorRow(agentName, "read_failed", "")
+			end try
+		end if
+	end repeat
+	return rowList
 end collectRows
+
+on agentRows(agentName, nowE)
+	if agentName is "Codex" then return my codexRows(nowE, true)
+	if agentName is "agy" then return my agyRows(nowE)
+	set liveRows to my claudeLiveRows(nowE)
+	if liveRows is not {} then return liveRows
+	return my claudeStoredRows(nowE)
+end agentRows
 
 on hiddenAgents()
 	if hiddenOverride is not missing value then return hiddenOverride
@@ -85,6 +81,8 @@ on keepClaudeRows(rowList, cachePath, nowE)
 	if rowList is {} then return rowList
 	set firstRow to item 1 of rowList
 	if |agent| of firstRow is not "Claude" or |absent| of firstRow then return rowList
+	-- Nothing published can be newer than a 5h row read just now.
+	if |error| of firstRow is "" and |label| of firstRow is "5h" and |age| of firstRow = 0 then return rowList
 	set previousCache to my parseJSON(my readFile(cachePath))
 	set keptRows to {}
 	set keptSession to {}
@@ -342,13 +340,6 @@ on lowerText(s)
 	return ((current application's NSString's stringWithString:s)'s lowercaseString()) as text
 end lowerText
 
-on splitText(s, delim)
-	set oldTID to AppleScript's text item delimiters
-	set AppleScript's text item delimiters to delim
-	set parts to text items of s
-	set AppleScript's text item delimiters to oldTID
-	return parts
-end splitText
 
 -- ---------------------------------------------------------------- row model
 
@@ -425,12 +416,8 @@ on makeRow(grp, lbl, used, resetE, captured, nowE)
 		if captured ≥ 0 and captured ≤ nowE and captured ≤ 253402300799 then set snapshotAge to nowE - captured
 	end if
 	set g to my groupUI(grp)
-	if resetE is missing value then
-		set resetOut to 0
-	else
-		set resetOut to resetE
-	end if
-	return {|group|:grp, |agent|:item 1 of g, |key|:item 2 of g, |sub|:item 3 of g, |label|:lbl, |used|:used, |remaining|:rem, |pace|:pc, |state|:sv, |reset|:resetOut, |reset_expired|:resetExpired, |age|:snapshotAge, |error|:"", |error_detail|:"", |absent|:false}
+	if resetE is missing value then set resetE to 0
+	return {|group|:grp, |agent|:item 1 of g, |key|:item 2 of g, |sub|:item 3 of g, |label|:lbl, |used|:used, |remaining|:rem, |pace|:pc, |state|:sv, |reset|:resetE, |reset_expired|:resetExpired, |age|:snapshotAge, |error|:"", |error_detail|:"", |absent|:false}
 end makeRow
 
 on errorRow(grp, code, detail)
@@ -504,8 +491,6 @@ on runSupervised(cmd, timeoutSec, rpcRequests)
 	set supervisor to "use strict;
 use warnings;
 use POSIX qw(setpgid WNOHANG);
-use IO::Handle;
-use JSON::PP qw(decode_json encode_json);
 my ($cmd, $seconds, $requests) = @ARGV;
 die 'invalid collection deadline' unless $seconds > 0;
 pipe(my $out, my $writer) or die $!;
@@ -542,6 +527,8 @@ my $terminate = sub {
 $SIG{ALRM} = sub { $terminate->(143) };
 alarm $seconds;
 if (length $requests) {
+    require IO::Handle;
+    require JSON::PP;
     $in->autoflush(1);
     print {$in} $requests;
 } else {
@@ -560,8 +547,8 @@ while (1) {
     $pending .= $chunk;
     while ((my $end = index($pending, \"\\n\")) >= 0) {
         my $line = substr($pending, 0, $end + 1, '');
-        my $msg = eval { decode_json($line) };
-        next unless ref($msg) eq 'HASH' && exists $msg->{id} && encode_json([$msg->{id}]) eq '[2]';
+        my $msg = eval { JSON::PP::decode_json($line) };
+        next unless ref($msg) eq 'HASH' && exists $msg->{id} && JSON::PP::encode_json([$msg->{id}]) eq '[2]';
         next if exists $msg->{method} || !(exists $msg->{result} || exists $msg->{error});
         $output = $line;
         $matched = 1;
@@ -653,11 +640,11 @@ end claudeAppRows
 
 -- ---------------------------------------------------------------- Codex
 
-on codexLive()
+on codexLive(codexCmd)
 	set r1 to "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usagebar\",\"version\":\"0.1\"}}}"
 	set r2 to "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"
 	set r3 to "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}"
-	set cmd to "cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & "exec " & my cliCommand("codex") & " app-server"
+	set cmd to "cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & "exec " & codexCmd & " app-server"
 	try
 		set outTxt to my runSupervised(cmd, CODEX_TIMEOUT, r1 & linefeed & r2 & linefeed & r3 & linefeed)
 		set msg to my parseJSON(outTxt)
@@ -738,6 +725,7 @@ for my $path (@ARGV) {
     pop @lines;  # Never decode a record that has no terminating newline.
     # The first usable event at a given epoch wins, so scan each file newest record first.
     for my $line (reverse @lines) {
+        next unless index($line, 'token_count') >= 0; # Most records are conversation. Do not decode them.
         my $event = eval { decode_json($line) };
         next unless ref($event) eq 'HASH';
         my $payload = $event->{payload};
@@ -787,10 +775,11 @@ on hasQuotaWindow(rowList)
 end hasQuotaWindow
 
 on codexRows(nowE, live)
-	if my cliCommand("codex") is "" then return {my absentRow("Codex")}
+	set codexCmd to my cliCommand("codex")
+	if codexCmd is "" then return {my absentRow("Codex")}
 	set liveRows to {}
 	if live then
-		set lims to my codexLive()
+		set lims to my codexLive(codexCmd)
 		if lims is not missing value then
 			set liveRows to my codexRowsFromLimits(lims, nowE)
 			if my hasQuotaWindow(liveRows) then return liveRows
@@ -808,7 +797,7 @@ on parseAgy(txt, nowE)
 	set pctShape to current application's NSPredicate's predicateWithFormat:"SELF MATCHES %@" argumentArray:{"([0-9]+([.][0-9]+)?|[.][0-9]+)%"}
 	set slots to {missing value, missing value, missing value, missing value}
 	repeat with ln in paragraphs of txt
-		set cols to my splitText(contents of ln, tab)
+		set cols to ((current application's NSString's stringWithString:(contents of ln))'s componentsSeparatedByString:tab) as list
 		if (count of cols) ≥ 2 then
 			set grpName to my lowerText(my trimText(item 1 of cols))
 			set winName to my lowerText(my trimText(item 2 of cols))
@@ -1489,6 +1478,8 @@ for my $root (grep { -d } @roots) {
 # dropped expired events, so such entries disappear once nothing is left.
 for my $key (keys %files) {
     my $f = $files{$key};
+    # An Agy conversation now read from the other folder must not count again.
+    delete $files{$key}, next if $agy && !exists $paths{$key} && pack('H*', $key) =~ m{(/[^/]+)\\z} && $seen{$1};
     delete $files{$key} unless exists $paths{$key} || @{$f->{events}} || %{$f->{incomplete}};
 }
 for my $key (sort keys %paths) {

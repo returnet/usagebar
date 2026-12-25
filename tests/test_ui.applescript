@@ -299,9 +299,55 @@ on testCostSwitch(ui)
 		my check("cost switch keeps plan and quota", {(switchItem's |state|()) as integer is 1, my menuText(ui) contains "$114.39", my menuText(ui) contains "x40.5", my menuText(ui) contains "Pro", my menuText(ui) contains "8%"}, {contents of isOn, contents of isOn, contents of isOn, true, true})
 	end repeat
 	set ui's costsOverride to true
+	script expiringUI
+		property parent : ui
+		property calls : 0
+		on multipleReset(agentName)
+			set calls to calls + 1
+			if calls is 1 then return 1 -- expires while the menu is being built
+			return 9999999999
+		end multipleReset
+	end script
+	expiringUI's buildMenu()
+	set quitCount to 0
+	repeat with ttl in ((ui's theMenu's itemArray())'s valueForKey:"title") as list
+		if (contents of ttl) is "Quit UsageBar" then set quitCount to quitCount + 1
+	end repeat
+	my check("an expiry during a build does not repeat the actions", {expiringUI's calls > 1, quitCount}, {true, 1})
 	set ui's usageRows to savedRows
 	ui's buildMenu()
 end testCostSwitch
+
+-- The queued fetch starts while another option is switched on. It must not queue one more.
+on testQueuedFetch(ui)
+	set savedState to {ui's fetchTask, ui's fetchInFlight, ui's fetchIssue, ui's lastFetchStart, ui's fetchLauncherOverride, ui's refetchWanted}
+	script finishedFetch
+		on isRunning()
+			return false
+		end isRunning
+		on terminationStatus()
+			return 0
+		end terminationStatus
+	end script
+	script nextFetch
+		property launches : 0
+		on launchFetch()
+			set launches to launches + 1
+			return me
+		end launchFetch
+		on isRunning()
+			return true
+		end isRunning
+	end script
+	set ui's fetchTask to finishedFetch
+	set ui's fetchLauncherOverride to nextFetch
+	set ui's refetchWanted to true
+	ui's fetchAgain()
+	my check("a queued fetch covers a later switch", {nextFetch's launches, ui's refetchWanted}, {1, false})
+	ui's fetchAgain()
+	my check("a switch during a running fetch queues another", {nextFetch's launches, ui's refetchWanted}, {1, true})
+	set {ui's fetchTask, ui's fetchInFlight, ui's fetchIssue, ui's lastFetchStart, ui's fetchLauncherOverride, ui's refetchWanted} to savedState
+end testQueuedFetch
 
 on testExtremeText(ui)
 	repeat with example in {{"≥$1,234,567.89", "≥$1.23M"}, {"$9,999.99", "$9,999.99"}, {"$12,345.67", "$12.3K"}, {"$999,999.99", "$999K"}, {"x1,000,000,000.0", "x1.00B"}, {"$1,000,000,000,000.00", "$1.00T"}, {"x1,234,567,890,123,456.0", "x999T+"}, {"–", "–"}, {"", ""}}
@@ -625,18 +671,19 @@ on runCacheTests(ui, tempDir, fm)
 
 	ui's displaySlept:(missing value)
 	my testAgentOrder(ui)
+	my testQueuedFetch(ui)
+	set writeFailed to false
+	try
+		ui's writePNG(ui's mkView(10), "/nonexistent/x.png")
+	on error
+		set writeFailed to true
+	end try
+	my check("a preview that cannot be written fails", writeFailed, true)
 
 	-- Only Refresh, Settings and Quit follow the footer. Settings holds every option.
-	set mainItems to (ui's theMenu's itemArray()) as list
-	set mainTitles to {}
-	repeat with mi in items -3 thru -1 of mainItems
-		set end of mainTitles to (mi's title()) as text
-	end repeat
+	set mainTitles to items -3 thru -1 of (((ui's theMenu's itemArray())'s valueForKey:"title") as list)
 	my check("main menu actions", mainTitles, {"Refresh", "Settings", "Quit UsageBar"})
-	set optionTitles to {}
-	repeat with mi in (ui's settingsMenu's itemArray()) as list
-		set end of optionTitles to (mi's title()) as text
-	end repeat
+	set optionTitles to ((ui's settingsMenu's itemArray())'s valueForKey:"title") as list
 	my check("settings options", optionTitles, {"Display", "Cost analysis", "Language", ""})
 	my check("settings hold the slider", ((ui's settingsMenu's itemAtIndex:3)'s view()) is not missing value, true)
 
@@ -830,7 +877,10 @@ on run
 	my check("behind pace keeps agent dot hue", (dotColor's isEqual:(ui's toneFor("agy", false))) as boolean, true)
 	my check("behind pace uses warning number color", (numberColor's isEqual:(ui's toneFor("warnT", false))) as boolean, true)
 	my check("lowest delta tooltip", ui's titleTooltip("lowest"), "Agy 8%p behind pace")
-	my check("overall hero stays absolute", ui's heroIndex(), {2, "Tightest limit"})
+	my check("the summary names the agent the icon shows", {ui's heroIndex(), item 1 of ui's percentSelection("lowest", true)}, {{3, "Tightest limit"}, 3})
+	set ui's paceDeltaOverride to false
+	my check("without pace the summary is the lowest limit", {ui's heroIndex(), item 1 of ui's percentSelection("lowest", false)}, {{2, "Tightest limit"}, 2})
+	set ui's paceDeltaOverride to true
 	set ui's styleOverride to "agent"
 	my check("Agy delta picks Gemini weekly", ui's percentSelection("agent", true), {3, -8})
 	my check("agent hero stays absolute", ui's heroIndex(), {3, "Top agent"})

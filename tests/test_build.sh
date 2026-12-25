@@ -21,6 +21,7 @@ assert_bundle() {
     test -x "$bundle_path/Contents/MacOS/applet" || fail "Missing executable in $bundle_path"
     test -s "$bundle_path/Contents/Resources/Scripts/main.scpt" || fail "Missing compiled applet in $bundle_path"
     test -s "$bundle_path/Contents/Resources/fetch.scpt" || fail "Missing compiled fetcher in $bundle_path"
+    test ! -w "$bundle_path/Contents/Resources/fetch.scpt" || fail "Running the fetcher would break the signature of $bundle_path"
     plist_path="$bundle_path/Contents/Info.plist"
     test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$plist_path")" = true ||
         fail "LSUIElement must be true in $bundle_path"

@@ -179,7 +179,8 @@ on serviceRefresh()
 	set cacheChanged to my reloadIfChanged()
 	if my startScheduledFetch(REFRESH_INTERVAL * (my refreshScale()), my isSuppressed()) then set fetchChanged to true
 	if menuOpen then
-		if cacheChanged or fetchChanged or (rebuildWanted and not (my menuBusy())) then
+		-- With rows on screen, a fetch starting or ending only changes the footer.
+		if cacheChanged or (fetchChanged and usageRows is {}) or (rebuildWanted and not (my menuBusy())) then
 			my rebuildMenu()
 		else
 			my updateMenuTiming()
@@ -576,10 +577,12 @@ on uiLanguage()
 	return my languageFor(my languageChoice(), (current application's NSLocale's preferredLanguages()) as list)
 end uiLanguage
 
+property stringsDict : missing value -- localizedStrings, bridged once
+
 on tr(stringKey)
 	set entryIndex to 0
 	if my uiLanguage() is "ko" then set entryIndex to 1
-	set stringsDict to current application's NSDictionary's dictionaryWithDictionary:localizedStrings
+	if stringsDict is missing value then set stringsDict to current application's NSDictionary's dictionaryWithDictionary:localizedStrings
 	set pair to stringsDict's objectForKey:stringKey
 	return (pair's objectAtIndex:entryIndex) as text
 end tr
@@ -688,12 +691,7 @@ on tone(nm)
 	return my toneFor(nm, curDark)
 end tone
 
-on agentHue(agentName)
-	if agentName is "Claude" then return "claude"
-	if agentName is "Codex" then return "codex"
-	return "agy"
-end agentHue
-
+-- Agent names work as keys too, since text comparison ignores case.
 on toneFor(nm, dk)
 	if nm is "claude" then
 		if dk then return my rgb({230, 128, 92}, 1)
@@ -846,10 +844,11 @@ on mkView(h)
 	return current application's NSView's alloc()'s initWithFrame:{{0, 0}, {W, h}}
 end mkView
 
-on addViewItem(v)
+on addViewItem(m, v)
 	set mi to current application's NSMenuItem's alloc()'s initWithTitle:"" action:(missing value) keyEquivalent:""
 	mi's setView:v
-	theMenu's addItem:mi
+	m's addItem:mi
+	return mi
 end addViewItem
 
 -- Stack one agent's rows on a faint rounded panel, as a single menu item.
@@ -867,8 +866,7 @@ on addSection(rowViews, agentName)
 		rowView's setFrameOrigin:{0, y}
 		v's addSubview:rowView
 	end repeat
-	my addViewItem(v)
-	set end of agentSections to {agentName, theMenu's itemAtIndex:((theMenu's numberOfItems()) - 1)}
+	set end of agentSections to {agentName, my addViewItem(theMenu, v)}
 end addSection
 
 -- ---------------------------------------------------------------- dragging agents
@@ -877,8 +875,8 @@ end addSection
 on trackPointer:aTimer
 	if not menuOpen then return
 	set isDown to ((current application's NSEvent's pressedMouseButtons()) as integer) mod 2 is 1
-	-- Nothing to do in the usual case. Keep the timer cheap.
-	if not isDown and not pointerDown then return
+	-- Nothing to do while the button is up, or held down elsewhere. Keep the timer cheap.
+	if isDown is pointerDown and pressedAgent is "" and draggedAgent is "" then return
 	my pointerStep(isDown, my pointParts(current application's NSEvent's mouseLocation()), my monotonicTime())
 end trackPointer:
 
@@ -1207,11 +1205,7 @@ on lowestDelta(agentName)
 			repeat with i from 1 to count of usageRows
 				set r to item i of usageRows
 				if (|agent| of r) is (contents of nm) and my countsInSummary(r) and (my windowMinutes(|label| of r)) = widestLen then
-					-- Older caches may lack pace entirely.
-					set rowPace to -1
-					try
-						set rowPace to (|pace| of r) as real
-					end try
+					set rowPace to |pace| of r
 					if rowPace ≥ 0 then
 						set deltaValue to (|remaining| of r) - rowPace
 						-- tie: prefer the row with less left
@@ -1258,11 +1252,12 @@ end deltaDescription
 
 -- hero row: the chosen agent's widest window in agent mode, otherwise the lowest overall
 on heroIndex()
-	if (my iconStyle()) is "agent" and (my iconAgent()) is not in absentAgents then
-		set idx to my widestIndex(my iconAgent())
-		if idx > 0 then return {idx, my tr("selected_agent")}
-	end if
-	return {my lowestIndex(""), my tr("tightest_limit")}
+	-- The same row the icon shows, so the two always name the same agent.
+	set styleName to my iconStyle()
+	set {idx, deltaValue} to my percentSelection(styleName, (my supportsPaceDelta(styleName)) and (my paceDeltaEnabled()))
+	if styleName is "agent" and idx > 0 then return {idx, my tr("selected_agent")}
+	if idx is 0 then set idx to my lowestIndex("")
+	return {idx, my tr("tightest_limit")}
 end heroIndex
 
 on menuBarIsDark()
@@ -1314,7 +1309,7 @@ on barsImage(styleName, dk)
 		(current application's NSBezierPath's bezierPathWithRoundedRect:trackRect xRadius:rad yRadius:rad)'s fill()
 		if v > 0 then
 			if colored then
-				(my toneFor(my agentHue(item i of visibleAgents), dk))'s setFill()
+				(my toneFor(item i of visibleAgents, dk))'s setFill()
 			else
 				(current application's NSColor's colorWithWhite:0 alpha:1)'s setFill()
 			end if
@@ -1378,10 +1373,7 @@ on barsTooltip()
 			set end of parts to (contents of nm) & " –"
 		end if
 	end repeat
-	set AppleScript's text item delimiters to " · "
-	set t to parts as text
-	set AppleScript's text item delimiters to ""
-	return t
+	return ((current application's NSArray's arrayWithArray:parts)'s componentsJoinedByString:" · ") as text
 end barsTooltip
 
 on titleTooltip(styleName)
@@ -1431,7 +1423,9 @@ end toggleCosts:
 
 -- A running fetch may have skipped what was just turned on. Then run another after it.
 on fetchAgain()
+	set wasQueued to refetchWanted
 	my pollFetch()
+	if wasQueued and not refetchWanted then return -- the queued fetch has just started
 	if not (my startFetch()) then set refetchWanted to true
 end fetchAgain
 
@@ -1574,10 +1568,7 @@ on iconMenuItem()
 		my addChoice(m, my tr(styleKey), "chooseStyle:", styleKey, styleKey is styleName)
 	end repeat
 	m's addItem:(current application's NSMenuItem's separatorItem())
-	set colorItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("color_icon")) action:"toggleColor:" keyEquivalent:""
-	colorItem's setTarget:me
-	if my iconColored() then colorItem's setState:(current application's NSControlStateValueOn)
-	m's addItem:colorItem
+	my addChoice(m, my tr("color_icon"), "toggleColor:", missing value, my iconColored())
 	set paceItem to my addChoice(m, my tr("pace_delta"), "togglePaceDelta:", "paceDelta", my paceDeltaEnabled())
 	paceItem's setEnabled:(my supportsPaceDelta(styleName))
 	m's addItem:(current application's NSMenuItem's separatorItem())
@@ -1585,9 +1576,7 @@ on iconMenuItem()
 	hdr's setEnabled:false
 	m's addItem:hdr
 	repeat with nm in my agentOrder()
-		set mi to current application's NSMenuItem's alloc()'s initWithTitle:"" action:(missing value) keyEquivalent:""
-		mi's setView:(my agentCheckbox(contents of nm))
-		m's addItem:mi
+		my addViewItem(m, my agentCheckbox(contents of nm))
 	end repeat
 	set parentItem to current application's NSMenuItem's alloc()'s initWithTitle:ttl action:(missing value) keyEquivalent:""
 	parentItem's setSubmenu:m
@@ -1853,17 +1842,17 @@ on headerLayout()
 	end repeat
 	-- Beside the badges first, then on a second line. Shorten large figures before
 	-- moving them, and never go below 10 pt.
-	repeat with placement in {{availableW, 0}, {W - 2 * ROW_X, 21}}
-		set {roomW, extraH} to contents of placement
-		repeat with candidate in {headers, compactHeaders}
-			repeat with sz in {12, 11, 10.5, 10}
-				set fontSize to contents of sz
-				set {widths, blockW} to my columnWidths(contents of candidate, probe, fontSize)
-				if blockW is 0 or blockW ≤ roomW then return {contents of candidate, widths, fontSize, blockW, extraH}
-			end repeat
+	set secondLine to missing value
+	repeat with candidate in {headers, compactHeaders}
+		repeat with sz in {12, 11, 10.5, 10}
+			set fontSize to contents of sz
+			set {widths, blockW} to my columnWidths(contents of candidate, probe, fontSize)
+			if blockW is 0 or blockW ≤ availableW then return {contents of candidate, widths, fontSize, blockW, 0}
+			if secondLine is missing value and blockW ≤ W - 2 * ROW_X then set secondLine to {contents of candidate, widths, fontSize, blockW, 21}
 		end repeat
 	end repeat
-	return {compactHeaders, widths, fontSize, blockW, extraH}
+	if secondLine is not missing value then return secondLine
+	return {compactHeaders, widths, fontSize, blockW, 21}
 end headerLayout
 
 on agentHeader(r, hdr, widths, fontSize, blockW, extraH)
@@ -1947,10 +1936,8 @@ on settingsMenuItem()
 	m's setDelegate:me
 	m's addItem:(my iconMenuItem())
 	my addChoice(m, my tr("cost_analysis"), "toggleCosts:", "costAnalysis", my costsEnabled())
-	set rateItem to current application's NSMenuItem's alloc()'s initWithTitle:"" action:(missing value) keyEquivalent:""
-	rateItem's setView:(my refreshRateView())
 	m's addItem:(my languageMenuItem())
-	m's addItem:rateItem
+	my addViewItem(m, my refreshRateView())
 	set settingsMenu to m
 	set parentItem to current application's NSMenuItem's alloc()'s initWithTitle:ttl action:(missing value) keyEquivalent:""
 	parentItem's setSubmenu:m
@@ -1989,7 +1976,7 @@ on buildMenu()
 			end if
 		end if
 		my mkLabel(v, my tr(emptyKey), 13, wReg, sec, padX, 6, innerW, 18, alignL, false)
-		my addViewItem(v)
+		my addViewItem(theMenu, v)
 	else
 		-- hero: absolute remaining among widest windows, overall or for the selected agent
 		set hero to my heroIndex()
@@ -2010,10 +1997,7 @@ on buildMenu()
 			set besideField to my mkLabel(v, my tr("remaining"), 13, wMed, sec, besideX, 24, 40, 17, alignL, false)
 			set besideW to (besideField's intrinsicContentSize())'s width as real
 			-- small signed pace delta above the "left" label (only when the window has a pace)
-			set heroPace to -1
-			try
-				set heroPace to (|pace| of r) as real
-			end try
+			set heroPace to |pace| of r
 			if heroPace ≥ 0 then
 				set heroDelta to (|remaining| of r) - heroPace
 				set deltaCol to sec
@@ -2030,7 +2014,7 @@ on buildMenu()
 			set tf to my mkLabel(v, "", 11, wReg, sec, whoX, 26, W - padX - whoX, 14, alignR, true)
 			set end of resetLabels to {tf, r}
 			my mkBar(v, padX, 8, innerW, 10, |remaining| of r, |pace| of r, |key| of r, stv)
-			my addViewItem(v)
+			my addViewItem(theMenu, v)
 			theMenu's addItem:(current application's NSMenuItem's separatorItem())
 		end if
 
@@ -2085,7 +2069,6 @@ on buildMenu()
 		footerItem's setEnabled:false
 		theMenu's addItem:footerItem
 	end if
-	my updateMenuTiming()
 	set refreshItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("refresh")) action:"refreshNow:" keyEquivalent:"r"
 	refreshItem's setTarget:me
 	theMenu's addItem:refreshItem
@@ -2093,6 +2076,8 @@ on buildMenu()
 	set quitItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("quit")) action:"quitNow:" keyEquivalent:"q"
 	quitItem's setTarget:me
 	theMenu's addItem:quitItem
+	-- Last, because a label that has just expired rebuilds the whole menu.
+	my updateMenuTiming()
 end buildMenu
 
 on updateMenuTiming()
@@ -2141,7 +2126,7 @@ on writePNG(v, outPath)
 	set rep to v's bitmapImageRepForCachingDisplayInRect:(v's |bounds|())
 	v's cacheDisplayInRect:(v's |bounds|()) toBitmapImageRep:rep
 	set png to rep's representationUsingType:(current application's NSBitmapImageFileTypePNG) |properties|:(current application's NSDictionary's dictionary())
-	png's writeToFile:outPath atomically:true
+	if not ((png's writeToFile:outPath atomically:true) as boolean) then error "Could not write " & outPath
 	return outPath
 end writePNG
 
