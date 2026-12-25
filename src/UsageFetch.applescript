@@ -4,14 +4,19 @@ use scripting additions
 
 -- UsageFetch: collects Claude / Codex / agy quota into ~/Library/Caches/UsageBar/usage.json.
 -- Read-only. Run in the background by UsageBar: osascript fetch.scpt
--- Sources: Claude snapshot JSON, codex app-server account/rateLimits/read (log fallback), agy -p /usage.
+-- Sources: claude -p /usage (status line snapshot fallback), codex app-server account/rateLimits/read (log fallback), agy -p /usage.
+-- Without a CLI, the copy or data in the Claude, ChatGPT or Antigravity app is used instead (cliCommand, claudeAppRows, agyAppRows).
 
 property WARN_FLOOR : 15
 property CRIT_FLOOR : 5
+property CLAUDE_TIMEOUT : 10
 property CODEX_TIMEOUT : 20
 property AGY_TIMEOUT : 60
+property hiddenOverride : missing value -- tests only: stands in for the app's hiddenAgents pref
 property costAnalysisOverride : missing value -- tests only: overrides the app's costAnalysis pref
-property PATH_PREFIX : "PATH=/opt/homebrew/bin:/usr/local/bin:$PATH "
+property AGY_APP_TIMEOUT : 25
+property PATH_PREFIX : "PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH "
+property APP_FOLDERS : {"/Applications", "~/Applications"} -- searched only when a CLI is missing
 
 on run argv
 	set cdir to my cacheDir()
@@ -22,7 +27,7 @@ on run argv
 		set nowE to my nowEpoch()
 		set rowList to my collectRows(nowE)
 		try
-			set rowList to my keepClaudeSession(rowList, cdir & "/usage.json", nowE)
+			set rowList to my keepClaudeRows(rowList, cdir & "/usage.json", nowE)
 		end try
 		try
 			set rowList to my addCosts(rowList, nowE, cdir, current application's NSHomeDirectory() as text)
@@ -34,47 +39,82 @@ on run argv
 	end try
 end run
 
+-- Agents switched off in the menu are not read at all.
 on collectRows(nowE)
-	try
-		set claudeList to my claudeRows(my claudeSnapshotPath(), nowE)
-	on error
-		set claudeList to {my errorRow("Claude", "read_failed", "")}
-	end try
-	try
-		set codexList to my codexRows(nowE, true)
-	on error
-		set codexList to {my errorRow("Codex", "read_failed", "")}
-	end try
-	try
-		set agyList to my agyRows(nowE)
-	on error
-		set agyList to {my errorRow("agy", "read_failed", "")}
-	end try
+	set hiddenNames to my hiddenAgents()
+	set {claudeList, codexList, agyList} to {{}, {}, {}}
+	if "Claude" is not in hiddenNames then
+		try
+			set claudeList to my claudeLiveRows(nowE)
+			if claudeList is {} then set claudeList to my claudeStoredRows(nowE)
+		on error
+			set claudeList to {my errorRow("Claude", "read_failed", "")}
+		end try
+	end if
+	if "Codex" is not in hiddenNames then
+		try
+			set codexList to my codexRows(nowE, true)
+		on error
+			set codexList to {my errorRow("Codex", "read_failed", "")}
+		end try
+	end if
+	if "Agy" is not in hiddenNames then
+		try
+			set agyList to my agyRows(nowE)
+		on error
+			set agyList to {my errorRow("agy", "read_failed", "")}
+		end try
+	end if
 	return claudeList & codexList & agyList
 end collectRows
 
--- Claude Code omits five_hour once that window resets, until its next response.
+on hiddenAgents()
+	if hiddenOverride is not missing value then return hiddenOverride
+	try
+		set prefs to current application's NSUserDefaults's standardUserDefaults()'s persistentDomainForName:"local.usagebar.UsageBar"
+		return (prefs's objectForKey:"hiddenAgents") as list
+	end try
+	return {}
+end hiddenAgents
+
+-- Keep the last published Claude rows when they are newer than what was just read,
+-- such as a stale status line snapshot after a failed live read.
+-- Claude Code also omits five_hour once that window resets, until its next response.
 -- Carry the last published 5h row so it reads as reset instead of vanishing.
-on keepClaudeSession(rowList, cachePath, nowE)
+on keepClaudeRows(rowList, cachePath, nowE)
 	if rowList is {} then return rowList
 	set firstRow to item 1 of rowList
-	if |agent| of firstRow is not "Claude" or |label| of firstRow is not "7d" or |error| of firstRow is not "" then return rowList
+	if |agent| of firstRow is not "Claude" or |absent| of firstRow then return rowList
 	set previousCache to my parseJSON(my readFile(cachePath))
+	set keptRows to {}
+	set keptSession to {}
+	set keptCapture to -1
 	repeat with entry in my dictValue(previousCache, "rows")
 		set oldRow to contents of entry
-		if my dictValue(oldRow, "agent") is "Claude" and my dictValue(oldRow, "label") is "5h" and my dictValue(oldRow, "error") is "" then
-			set resetE to my dictValue(oldRow, "reset")
-			if not my isNumber(resetE) or resetE ≤ 0 then return rowList
+		if my dictValue(oldRow, "agent") is "Claude" and my dictValue(oldRow, "error") is "" then
 			set captured to missing value
 			set snapshotAge to my dictValue(oldRow, "age")
 			if my isNumber(snapshotAge) and snapshotAge ≥ 0 then set captured to (my dictValue(previousCache, "updated")) - snapshotAge
-			set keptRow to my makeRow("Claude", "5h", my dictValue(oldRow, "used"), resetE, captured, nowE)
-			if |error| of keptRow is not "" then return rowList
-			return {keptRow} & rowList
+			set keptRow to my makeRow("Claude", my dictValue(oldRow, "label"), my dictValue(oldRow, "used"), my dictValue(oldRow, "reset"), captured, nowE)
+			if |error| of keptRow is "" then
+				set end of keptRows to keptRow
+				if |age| of keptRow ≥ 0 then set keptCapture to captured
+				if |label| of keptRow is "5h" and |reset| of keptRow > 0 then set keptSession to {keptRow}
+			end if
 		end if
 	end repeat
+	set newCapture to -1
+	if |error| of firstRow is "" and |age| of firstRow ≥ 0 then set newCapture to nowE - (|age| of firstRow)
+	-- One second absorbs rounding in the cached age.
+	if keptCapture > newCapture + 1 then
+		repeat with r in rowList
+			if |agent| of r is not "Claude" then set end of keptRows to contents of r
+		end repeat
+		return keptRows
+	end if
+	if |label| of firstRow is "7d" and |error| of firstRow is "" then return keptSession & rowList
 	return rowList
-end keepClaudeSession
+end keepClaudeRows
 
 -- ---------------------------------------------------------------- basics
 
@@ -84,6 +124,63 @@ on cacheDir()
 	if not created then error "could not create cache directory " & p
 	return p
 end cacheDir
+
+-- A local command: it sends no prompt and uses no tokens. Returns {} on any failure.
+on claudeLiveRows(nowE)
+	set claudeCmd to my claudeCommand(nowE)
+	if claudeCmd is "" then return {}
+	-- Keep only the two account-wide windows. Drop everything else inside the pipe.
+	set filterLimits to "use JSON::PP;
+my %keep;
+while (my $line = <STDIN>) {
+    next unless index($line, '\"usage_report\"') >= 0;
+    my $event = eval { decode_json($line) } or next;
+    my $report = $event->{usage_report};
+    next unless ref($report) eq 'HASH' && ref($report->{rate_limits}) eq 'HASH' && ref($report->{rate_limits}{limits}) eq 'ARRAY';
+    for my $limit (@{$report->{rate_limits}{limits}}) {
+        next unless ref($limit) eq 'HASH' && $limit->{kind} =~ /\\A(?:session|weekly_all)\\z/;
+        $keep{$limit->{kind}} = {percent=>$limit->{percent}, resets_at=>$limit->{resets_at}};
+    }
+}
+print encode_json(\\%keep);"
+	set cmd to "set -o pipefail; cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & claudeCmd & " -p /usage --safe-mode --no-session-persistence --verbose --output-format stream-json </dev/null | /usr/bin/perl -e " & quoted form of filterLimits
+	set rowList to {}
+	try
+		set liveLimits to my parseJSON(my runWithDeadline(cmd, CLAUDE_TIMEOUT))
+		repeat with pair in {{"session", "5h"}, {"weekly_all", "7d"}}
+			set win to my dictValue(liveLimits, item 1 of pair)
+			if win is not missing value then
+				set quotaRow to my makeRow("Claude", item 2 of pair, my dictValue(win, "percent"), my isoToEpoch(my dictValue(win, "resets_at")), nowE, nowE)
+				if |error| of quotaRow is "" then set end of rowList to quotaRow
+			end if
+		end repeat
+	on error
+		set rowList to {}
+	end try
+	if rowList is {} and claudeCmd is not "claude" then
+		try
+			do shell script "/usr/bin/touch " & quoted form of my claudeAppMarker()
+		end try
+	end if
+	return rowList
+end claudeLiveRows
+
+on claudeAppMarker()
+	return my cacheDir() & "/claude-app-signed-out"
+end claudeAppMarker
+
+-- The desktop app signs its bundled CLI in only for its own sessions, so on its own the
+-- CLI is usually signed out. After a failure, leave it alone for 15 minutes.
+on claudeCommand(nowE)
+	set claudeCmd to my cliCommand("claude")
+	if claudeCmd is "" or claudeCmd is "claude" then return claudeCmd
+	set attrs to current application's NSFileManager's defaultManager()'s attributesOfItemAtPath:(my claudeAppMarker()) |error|:(missing value)
+	if attrs is not missing value then
+		set markerAge to nowE - ((attrs's fileModificationDate()'s timeIntervalSince1970()) as real)
+		if markerAge < 900 and markerAge > -900 then return ""
+	end if
+	return claudeCmd
+end claudeCommand
 
 on claudeSnapshotPath()
 	return (current application's NSHomeDirectory() as text) & "/.cache/claude-usage/rate_limits.json"
@@ -357,6 +454,46 @@ on cliExists(nm)
 	end try
 end cliExists
 
+-- The shell word that runs an agent's CLI, or "". The copy bundled in the desktop app is
+-- looked up only when PATH has none, so the two are never read together.
+on cliCommand(nm)
+	if my cliExists(nm) then return nm
+	set appPath to my appBinary(nm)
+	if appPath is "" then return ""
+	return quoted form of appPath
+end cliCommand
+
+on appBinary(nm)
+	if nm is "claude" then
+		-- The app keeps versioned downloads, some with a build folder in between.
+		try
+			return do shell script "cd " & quoted form of (my claudeAppData() & "/claude-code") & " && /bin/ls -t | while read -r p; do for b in \"$PWD/$p\"/claude.app/Contents/MacOS/claude \"$PWD/$p\"/*/claude.app/Contents/MacOS/claude; do [ -x \"$b\" ] && printf %s \"$b\" && exit; done; done"
+		end try
+		return ""
+	end if
+	if nm is "codex" then
+		return my appFile({"ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "Codex.app/Contents/Resources/codex"})
+	end if
+	if nm is "agy" then return my appFile({"Antigravity.app/Contents/Resources/bin/language_server"})
+	return ""
+end appBinary
+
+on appFile(relativePaths)
+	set fm to current application's NSFileManager's defaultManager()
+	repeat with folder in APP_FOLDERS
+		set folderPath to ((current application's NSString's stringWithString:(contents of folder))'s stringByExpandingTildeInPath()) as text
+		repeat with p in relativePaths
+			set fullPath to folderPath & "/" & (contents of p)
+			if (fm's isExecutableFileAtPath:fullPath) as boolean then return fullPath
+		end repeat
+	end repeat
+	return ""
+end appFile
+
+on claudeAppData()
+	return (current application's NSHomeDirectory() as text) & "/Library/Application Support/Claude"
+end claudeAppData
+
 -- The deadline covers stdout EOF and child exit. RPC stdin stays open until a
 -- complete reply to request 2, server exit or expiry.
 on runWithDeadline(cmd, timeoutSec)
@@ -474,13 +611,53 @@ on claudeRows(snapPath, nowE)
 	return rowList
 end claudeRows
 
+-- After a failed live read: the status line snapshot, or the desktop app's own history
+-- when that is newer. A recent snapshot is used without opening the history.
+on claudeStoredRows(nowE)
+	set rowList to my claudeRows(my claudeSnapshotPath(), nowE)
+	set firstRow to item 1 of rowList
+	set usable to |error| of firstRow is "" and |age| of firstRow ≥ 0
+	if usable and |age| of firstRow ≤ 600 then return rowList
+	set appRows to my claudeAppRows(my claudeAppData() & "/plan-usage-history.json", nowE)
+	if appRows is {} then
+		if |absent| of firstRow and my appFile({"Claude.app/Contents/MacOS/Claude"}) is not "" then return {my errorRow("Claude", "no_data", "")}
+		return rowList
+	end if
+	if usable and |age| of firstRow ≤ |age| of item 1 of appRows then return rowList
+	return appRows
+end claudeStoredRows
+
+-- The desktop app appends a sample whenever it checks the plan's usage. Samples have no
+-- reset times, so a window is dropped once it must have reset since the sample.
+on claudeAppRows(historyPath, nowE)
+	set rowList to {}
+	try
+		set history to my jsonObject(my readLimitedFile(historyPath, 4000000))
+		set sample to (history's objectForKey:"samples")'s lastObject()
+		set captured to ((sample's objectForKey:"t")'s doubleValue() as real) / 1000
+		set sampleAge to nowE - captured
+		if sampleAge < 0 then return {}
+		repeat with entry in {{"fh", "5h", 18000}, {"sd", "7d", 604800}}
+			set {usageKey, winLabel, winSecs} to contents of entry
+			set used to (sample's objectForKey:"u")'s objectForKey:usageKey
+			if used is not missing value and sampleAge < winSecs then
+				set quotaRow to my makeRow("Claude", winLabel, item 1 of ((current application's NSArray's arrayWithObject:used) as list), missing value, captured, nowE)
+				if |error| of quotaRow is "" then set end of rowList to quotaRow
+			end if
+		end repeat
+	on error
+		return {}
+	end try
+	return rowList
+end claudeAppRows
+
 -- ---------------------------------------------------------------- Codex
 
 on codexLive()
 	set r1 to "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usagebar\",\"version\":\"0.1\"}}}"
 	set r2 to "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"
 	set r3 to "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}"
-	set cmd to "cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & "exec codex app-server"
+	set cmd to "cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & "exec " & my cliCommand("codex") & " app-server"
 	try
 		set outTxt to my runSupervised(cmd, CODEX_TIMEOUT, r1 & linefeed & r2 & linefeed & r3 & linefeed)
 		set msg to my parseJSON(outTxt)
@@ -610,7 +787,7 @@ on hasQuotaWindow(rowList)
 end hasQuotaWindow
 
 on codexRows(nowE, live)
-	if not (my cliExists("codex")) then return {my absentRow("Codex")}
+	if my cliCommand("codex") is "" then return {my absentRow("Codex")}
 	set liveRows to {}
 	if live then
 		set lims to my codexLive()
@@ -676,7 +853,11 @@ on parseAgy(txt, nowE)
 end parseAgy
 
 on agyRows(nowE)
-	if not (my cliExists("agy")) then return {my absentRow("agy")}
+	if not (my cliExists("agy")) then
+		set serverPath to my appBinary("agy")
+		if serverPath is "" then return {my absentRow("agy")}
+		return my agyAppRows(serverPath, nowE)
+	end if
 	set cmd to "cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & "exec agy -p /usage"
 	try
 		set outTxt to my runWithDeadline(cmd, AGY_TIMEOUT)
@@ -689,6 +870,100 @@ on agyRows(nowE)
 	if rowList is {} then return {my errorRow("agy", "unparsed", "")}
 	return rowList
 end agyRows
+
+-- Without the CLI, start the app's own server for a moment and ask it for the quota.
+-- It signs in by itself and keeps its files in our cache folder, away from the app's data.
+-- Never take the access token of a server that the app is running.
+on agyAppRows(serverPath, nowE)
+	set askServer to "use strict;
+use JSON::PP qw(decode_json);
+use HTTP::Tiny;
+use POSIX qw(WNOHANG);
+my ($server, $data) = @ARGV;
+umask 0077;
+mkdir $data;
+open my $random, '<', '/dev/urandom' or die;
+read($random, my $raw, 16) == 16 or die;
+$ENV{ANTIGRAVITY_SERVER_CSRF_TOKEN} = unpack 'H*', $raw;
+# The server's log can name the account. Unlink it before anything is written.
+open my $out, '>', \"$data/server.log\" or die;
+open my $log, '<', \"$data/server.log\" or die;
+unlink \"$data/server.log\";
+# The server exits when this process does, since only it holds the other end of stdin.
+pipe(my $stdin, my $hold) or die;
+my $pid = fork();
+defined $pid or die;
+if (!$pid) {
+    open STDIN, '<&', $stdin or die;
+    open STDOUT, '>&', $out or die;
+    open STDERR, '>&', $out or die;
+    # Signed out, the server must never open a browser window.
+    exec '/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny process-exec (literal \"/usr/bin/open\"))(deny lsopen)',
+        $server, qw(--standalone --exit_on_stdin_close --override_ide_name=antigravity --override_user_agent_name=antigravity
+        --subclient_type=hub --http_server_port=0 --https_server_port=0 --app_data_dir=antigravity --disable_telemetry), \"--gemini_dir=$data\";
+    exit 127;
+}
+close $stdin;
+my ($text, $port) = ('');
+for (1..500) {
+    seek($log, 0, 1);
+    while (sysread($log, my $chunk, 65536)) { $text .= $chunk }
+    last if ($port) = $text =~ /listening on \\w+ port at (\\d+) for HTTP\\b(?!S)/i;
+    last if waitpid($pid, WNOHANG);
+    select undef, undef, undef, 0.02;
+}
+my $http = HTTP::Tiny->new(timeout=>15, proxy=>undef, http_proxy=>undef, https_proxy=>undef);
+sub ask {
+    my $r = $http->post(\"http://127.0.0.1:$port/exa.language_server_pb.LanguageServerService/$_[0]\", {content=>'{}',
+        headers=>{'content-type'=>'application/json', 'x-codeium-csrf-token'=>$ENV{ANTIGRAVITY_SERVER_CSRF_TOKEN}}});
+    return ($r->{success} ? eval { decode_json($r->{content}) } : undef, $r->{content} // '');
+}
+my ($result, $failed) = ('', 1);
+if ($port) {
+    my ($quota, $message) = ask('RetrieveUserQuotaSummary');
+    my %group = (gemini=>'Gemini Models', '3p'=>'Claude and GPT models');
+    my %window = ('5h'=>'Five Hour Limit Remaining', weekly=>'Weekly Limit Remaining');
+    my $groups = eval { $quota->{response}{groups} } // [];
+    for my $g (@$groups) {
+        for my $b (@{$g->{buckets} // []}) {
+            my ($who, $when) = ($b->{bucketId} // '') =~ /\\A(gemini|3p)-(5h|weekly)\\z/ or next;
+            my $reset = $b->{resetTime} // '';
+            # Protobuf JSON leaves out zero. A reset time shows that the bucket is in use.
+            my $rest = $b->{remainingFraction} // (length $reset ? 0 : next);
+            next unless $rest =~ /\\A[0-9.eE+-]+\\z/ && $reset =~ /\\A[0-9TZ:.+-]*\\z/;
+            $result .= sprintf(\"%s\\t%s\\t%.4f%%\\t%s\\n\", $group{$who}, $window{$when}, 100*$rest, $reset);
+        }
+    }
+    if ($result) {
+        $failed = 0;
+        my $plan = eval { (ask('GetUserStatus'))[0]{userStatus}{userTier}{name} } // '';
+        $result .= \"Plan\\t$plan\\n\" if $plan =~ /\\A[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}\\z/;
+    } elsif ($message =~ /not logged in/i) {
+        ($result, $failed) = ('signed_out', 0);
+    }
+}
+close $hold;
+kill 'TERM', $pid;
+for (1..50) {
+    last if waitpid($pid, WNOHANG);
+    select undef, undef, undef, 0.02;
+    kill 'KILL', $pid if $_ == 49;
+}
+exit 1 if $failed;
+print $result;"
+	try
+		set outTxt to my runWithDeadline("exec /usr/bin/perl -e " & quoted form of askServer & " -- " & quoted form of serverPath & " " & quoted form of (my cacheDir() & "/antigravity"), AGY_APP_TIMEOUT)
+	on error errMsg number errNum
+		if errNum = 143 and errMsg contains "UsageBar collection deadline expired" then return {my errorRow("agy", "timeout", "")}
+		return {my errorRow("agy", "read_failed", "")}
+	end try
+	if outTxt is "signed_out" then return {my errorRow("agy", "signed_out", "")}
+	set rowList to my parseAgy(outTxt, nowE)
+	if rowList is {} then return {my errorRow("agy", "unparsed", "")}
+	set planLine to last paragraph of outTxt
+	if planLine starts with ("Plan" & tab) then set item 1 of rowList to {|plan|:my validPlan(text 6 thru -1 of planLine)} & (item 1 of rowList)
+	return rowList
+end agyAppRows
 
 -- ---------------------------------------------------------------- optional header accounting
 
@@ -729,8 +1004,10 @@ for ($tier, $sub) {
     }
 }
 print $name if $name =~ /^[a-z0-9_ .-]{1,100}$/;"
+	set claudeCmd to my claudeCommand(my nowEpoch())
+	if claudeCmd is "" then return ""
 	try
-		return my runWithDeadline("set -o pipefail; " & PATH_PREFIX & "claude auth status --json | /usr/bin/perl -e " & quoted form of filterPlan, 4)
+		return my runWithDeadline("set -o pipefail; " & PATH_PREFIX & claudeCmd & " auth status --json | /usr/bin/perl -e " & quoted form of filterPlan, 4)
 	end try
 	return ""
 end claudePlan
@@ -911,7 +1188,7 @@ on addCosts(rowList, nowE, cdir, homePath)
 				end if
 				set costs to {|api_usd|:-1, |lower_bound|:false, |calculating|:false}
 				-- Leave headroom for publication before the UI's 60-second slow indicator.
-				if ag is "Agy" then set planName to my agyPlan(cdir, nowE, (my nowEpoch()) - nowE < 29)
+				if ag is "Agy" and planName is "" and my cliExists("agy") then set planName to my agyPlan(cdir, nowE, (my nowEpoch()) - nowE < 29)
 				if (my nowEpoch()) - nowE < 40 then
 					if ag is "Claude" then set planName to my claudePlan()
 					try
@@ -953,7 +1230,8 @@ umask 0077;
 my $deadline = clock_gettime(CLOCK_MONOTONIC) + $budget;
 my $claude = $agent eq 'Claude';
 my $agy = $agent eq 'Agy';
-my $root = $home . ($agy ? '/.gemini/antigravity-cli/conversations' : $claude ? '/.claude/projects' : '/.codex/sessions');
+# The Agy CLI and app share one quota but keep separate conversations.
+my @roots = map { $home . $_ } $agy ? ('/.gemini/antigravity-cli/conversations', '/.gemini/antigravity/conversations') : $claude ? '/.claude/projects' : '/.codex/sessions';
 my $since = int($now - 604800);
 $since = int($start) if $start < $since;
 
@@ -1191,13 +1469,14 @@ sub anchor {
 }
 
 my %files = restore();
-my (%paths, $incomplete, $lower);
-if (-d $root) {
+my (%paths, %seen, $incomplete, $lower);
+for my $root (grep { -d } @roots) {
     local $SIG{__WARN__} = sub { $lower = 1 };
     find({no_chdir=>1, wanted=>sub {
         if ($agy) {
             return unless m{^\\Q$root\\E/[^/]+\\.db\\z} && !-l $_ && -f _;
             return if (stat _)[9] < $since && ((stat \"$_-wal\")[9] // 0) < $since;
+            return if $seen{substr($_, length $root)}++; # The same conversation in both.
             $paths{unpack('H*', $_)} = $_;
             return;
         }

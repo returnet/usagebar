@@ -27,7 +27,9 @@ property tickSeconds : 10
 property REFRESH_INTERVAL : 300 -- background refresh while nobody is looking
 property OPEN_COOLDOWN : 60 -- opening the menu fetches at once, at most this often
 property FETCH_TIMEOUT : 60 -- switch the footer to a delay message after this
-property STALE_AFTER : 600
+property REFRESH_SCALES : {0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0} -- slider notches, applied to both intervals
+property DEFAULT_STEP : 5 -- the notch for 1.0, counted from 0
+property STALE_AFTER : 600 -- at least two background intervals (staleLimit)
 property lastFetchStart : missing value -- monotonic time of the last launch attempt
 property fetchTask : missing value
 property fetchInFlight : false
@@ -38,21 +40,39 @@ property screenLocked : false
 property sessionInactive : false
 property menuOpen : false
 property openTimer : missing value
+property settingsMenu : missing value
+property settingsOpen : false
+property rebuildWanted : false -- a rebuild would close the open Settings submenu or end a drag, so it waits
 property AGENTS : {"Claude", "Codex", "Agy"}
+property allRows : {} -- cached rows of installed agents, including those switched off
+property DRAG_HOLD : 1.2 -- press an agent's panel this long to move it
+property agentSections : {} -- {agent, menu item} for each panel, top to bottom
+property dragTimer : missing value
+property pointerDown : false
+property pressedAgent : "" -- the panel under a press that has not become a drag
+property pressStart : 0
+property draggedAgent : ""
+property dragWindow : missing value -- see-through copy of the dragged panel, under the pointer
+property dragGrab : {0, 0} -- from the copy's bottom left corner to the pointer
 property ICON_STYLES : {"vbars", "hbars", "lowest", "agent"}
 property LANGUAGE_CHOICES : {"auto", "en", "ko"}
 property curDark : false -- appearance resolved once per menu build
-property W : 320
-property padX : 14
+property W : 342
+property padX : 16 -- both content edges; AppKit starts the main menu's item titles here too (measured on macOS 26)
+property CHECK_W : 7 -- a menu with a checked item starts its titles this much further in
+property ROW_X : 25 -- content inside an agent panel, whose own edges are at padX
 property SECTION_GAP : 10 -- space between agent panels
 property SECTION_PAD : 4
 property styleOverride : missing value -- preview/tests only: overrides the iconStyle pref
-property agentOverride : missing value -- preview/tests only: overrides the iconAgent pref
+property agentOverride : missing value -- preview/tests only: overrides the top agent
+property orderOverride : missing value -- tests only: stands in for the agentOrder pref
+property hiddenOverride : missing value -- tests only: stands in for the hiddenAgents pref
 property colorOverride : missing value -- preview/tests only: true/false overrides the iconColor pref
 property paceDeltaOverride : missing value -- preview/tests only: overrides the paceDelta pref
 property languageOverride : missing value -- preview/tests only: overrides the language pref
 property costsOverride : missing value -- preview/tests only: overrides the costAnalysis pref
-property refetchWanted : false -- cost analysis was turned on during a fetch that may have skipped it
+property stepOverride : missing value -- preview/tests only: stands in for the refreshStep pref
+property refetchWanted : false -- something was turned on during a fetch that may have skipped it
 property forceDark : missing value -- preview only: true/false overrides the system appearance
 property cachePathOverride : missing value -- tests only
 property nowOverride : missing value -- tests only
@@ -77,22 +97,22 @@ property localizedStrings : {¬
 	|warn|:{"▲ Running low", "▲ 여유 적음"}, ¬
 	|crit|:{"▲ Almost out", "▲ 거의 소진"}, ¬
 	|tightest_limit|:{"Tightest limit", "가장 빠듯한 한도"}, ¬
-	|selected_agent|:{"Selected agent", "선택 에이전트"}, ¬
+	|selected_agent|:{"Top agent", "대표 에이전트"}, ¬
 	|remaining|:{"left", "남음"}, ¬
 	|updated|:{"Updated", "업데이트"}, ¬
 	|fetching|:{"Fetching…", "조회 중…"}, ¬
 	|loading|:{"Loading usage…", "사용량을 불러오는 중…"}, ¬
-	|icon|:{"Icon", "아이콘 표시"}, ¬
+	|icon|:{"Display", "표시 설정"}, ¬
 	|vbars|:{"3 bars · vertical", "막대 3개 · 세로"}, ¬
 	|hbars|:{"3 bars · horizontal", "막대 3개 · 가로"}, ¬
 	|lowest|:{"Lowest %", "최저 %"}, ¬
-	|agent|:{"Selected agent %", "선택 에이전트 %"}, ¬
+	|agent|:{"Top agent %", "대표 에이전트 %"}, ¬
 	|color_icon|:{"Color icon", "컬러 아이콘"}, ¬
 	|pace_delta|:{"Show vs. pace", "페이스 대비 표시"}, ¬
 	|ahead_of_pace|:{"%@ ahead of pace", "페이스보다 %@ 여유"}, ¬
 	|behind_pace|:{"%@ behind pace", "페이스보다 %@ 초과 사용"}, ¬
 	|on_pace|:{"On pace", "페이스와 동일"}, ¬
-	|agent_to_show|:{"Agent to show", "표시할 에이전트"}, ¬
+	|agent_to_show|:{"Agents to show", "표시할 에이전트"}, ¬
 	|cost_analysis|:{"Cost analysis", "사용금액 분석"}, ¬
 	|refresh|:{"Refresh", "새로 고침"}, ¬
 	|quit|:{"Quit UsageBar", "UsageBar 종료"}, ¬
@@ -113,7 +133,13 @@ property localizedStrings : {¬
 	|invalid_window|:{"Couldn’t read usage window", "사용량 기간을 읽을 수 없음"}} & {¬
 	|cost_tip|:{"Weekly API price estimate / subscription cost. The cost is one week of the plan times the quota used or the time elapsed, whichever is larger, so running below pace lowers x. x is the API estimate divided by that cost. ≥ marks a lower bound. Without a valid weekly reset, amounts cover the last 7 days.", "주간 API 요금 추정액 / 구독료입니다. 구독료는 1주 요금에 쿼터 사용률과 시간 경과율 중 큰 값을 곱합니다. 페이스보다 덜 쓰면 x가 낮아집니다. x는 API 추정액이 구독료의 몇 배인지 나타냅니다. ≥는 최솟값입니다. 유효한 주간 리셋 시각이 없으면 최근 7일을 계산합니다."}, ¬
 	|calculating|:{"Calculating…", "계산 중…"}, ¬
-	|no_supported_cli|:{"No supported CLI installed", "설치된 지원 CLI가 없습니다"}, ¬
+	|no_supported_cli|:{"No supported CLI or app installed", "설치된 지원 CLI나 앱이 없습니다"}, ¬
+	|no_agents_shown|:{"No agents switched on in Settings", "설정에서 표시할 에이전트를 켜세요"}, ¬
+	|settings|:{"Settings", "설정"}, ¬
+	|refresh_rate|:{"Refresh interval", "재조회 간격"}, ¬
+	|rate_values|:{"%1s on open · %2s otherwise", "열 때 %1초 · 평소 %2초"}, ¬
+	|rate_tip|:{"Minimum time between automatic refreshes, when you open the menu and in the background.", "자동 재조회 사이의 최소 간격입니다. 메뉴를 열 때와 백그라운드에 각각 적용됩니다."}, ¬
+	|signed_out|:{"Sign in to the app first", "앱에 로그인하세요"}, ¬
 	|cache_read_failed|:{"Couldn’t read usage cache", "사용량 캐시를 읽을 수 없음"}, ¬
 	|cache_stale|:{"Usage cache is stale", "사용량 캐시가 오래됨"}, ¬
 	|cache_time_unknown|:{"Cache age unknown", "캐시 경과 시간 알 수 없음"}, ¬
@@ -145,21 +171,45 @@ end monotonicTime
 
 on startMonitoring()
 	my registerObservers()
-	my startScheduledFetch(REFRESH_INTERVAL, my isSuppressed())
+	my startScheduledFetch(REFRESH_INTERVAL * (my refreshScale()), my isSuppressed())
 end startMonitoring
 
 on serviceRefresh()
 	set fetchChanged to my pollFetch()
 	set cacheChanged to my reloadIfChanged()
-	if my startScheduledFetch(REFRESH_INTERVAL, my isSuppressed()) then set fetchChanged to true
+	if my startScheduledFetch(REFRESH_INTERVAL * (my refreshScale()), my isSuppressed()) then set fetchChanged to true
 	if menuOpen then
-		if cacheChanged or fetchChanged then
-			my buildMenu()
+		if cacheChanged or fetchChanged or (rebuildWanted and not (my menuBusy())) then
+			my rebuildMenu()
 		else
 			my updateMenuTiming()
 		end if
 	end if
 end serviceRefresh
+
+-- slider notch, from 0
+on refreshStep()
+	set chosen to stepOverride
+	try
+		if chosen is missing value then
+			set v to current application's NSUserDefaults's standardUserDefaults()'s objectForKey:"refreshStep"
+			if v is missing value then return DEFAULT_STEP
+			set chosen to v as integer
+		end if
+		if chosen ≥ 0 and chosen < (count of REFRESH_SCALES) then return chosen
+	end try
+	return DEFAULT_STEP
+end refreshStep
+
+on refreshScale()
+	return item ((my refreshStep()) + 1) of REFRESH_SCALES
+end refreshScale
+
+on staleLimit()
+	set twoRefreshes to 2 * REFRESH_INTERVAL * (my refreshScale())
+	if twoRefreshes > STALE_AFTER then return twoRefreshes
+	return STALE_AFTER
+end staleLimit
 
 -- pure decision, unit-tested: due when not suppressed and the interval has passed
 on fetchDue(uptime, lastStart, interval, suppressed)
@@ -368,7 +418,8 @@ on reloadIfChanged()
 		set cacheReadFailed to true
 		return changed
 	end try
-	set usageRows to nextRows
+	set allRows to nextRows
+	set usageRows to my arrangedRows(nextRows)
 	set absentAgents to nextAbsent
 	set updatedEpoch to nextUpdated
 	set lastCacheData to rawJSON
@@ -441,11 +492,69 @@ end splitRows
 
 on presentAgents()
 	set out to {}
-	repeat with nm in AGENTS
+	repeat with nm in my shownAgents()
 		if (contents of nm) is not in absentAgents then set end of out to contents of nm
 	end repeat
 	return out
 end presentAgents
+
+-- Known names from a saved list, in its order and in their canonical spelling.
+on knownAgents(k)
+	set out to {}
+	try
+		set saved to current application's NSUserDefaults's standardUserDefaults()'s stringArrayForKey:k
+		if saved is missing value then return out
+		repeat with savedName in (saved as list)
+			repeat with nm in AGENTS
+				if (savedName as text) is (contents of nm) and (contents of nm) is not in out then set end of out to contents of nm
+			end repeat
+		end repeat
+	end try
+	return out
+end knownAgents
+
+-- Every agent, top to bottom. Before the first drag, the agent once chosen for the icon leads.
+on agentOrder()
+	if orderOverride is not missing value then
+		set out to orderOverride
+	else
+		set out to my knownAgents("agentOrder")
+		if out is {} then set out to {my prefChoice("iconAgent", AGENTS, "Claude")}
+	end if
+	repeat with nm in AGENTS
+		if (contents of nm) is not in out then set out to out & {contents of nm}
+	end repeat
+	return out
+end agentOrder
+
+on hiddenAgents()
+	if hiddenOverride is not missing value then return hiddenOverride
+	return my knownAgents("hiddenAgents")
+end hiddenAgents
+
+on shownAgents()
+	set hiddenNames to my hiddenAgents()
+	set out to {}
+	repeat with nm in my agentOrder()
+		if (contents of nm) is not in hiddenNames then set end of out to contents of nm
+	end repeat
+	return out
+end shownAgents
+
+on arrangedRows(rowList)
+	set out to {}
+	repeat with nm in my shownAgents()
+		repeat with r in rowList
+			if |agent| of r is (contents of nm) then set end of out to contents of r
+		end repeat
+	end repeat
+	return out
+end arrangedRows
+
+on rearrange()
+	set usageRows to my arrangedRows(allRows)
+	my refreshTitle:(missing value)
+end rearrange
 
 -- ---------------------------------------------------------------- localization
 
@@ -544,7 +653,7 @@ on ageText(rowRec)
 	set cacheElapsed to my cacheAge()
 	if cacheElapsed is missing value then return my tr("age_unknown")
 	set snapshotAge to snapshotAge + cacheElapsed
-	if snapshotAge ≤ STALE_AFTER then return ""
+	if snapshotAge ≤ my staleLimit() then return ""
 	return my durationText(snapshotAge) & " " & my tr("ago")
 end ageText
 
@@ -650,7 +759,19 @@ on newLabel(txt)
 	return f
 end newLabel
 
+-- mkLabel's parameter w hides the property W, since names ignore case.
+on contentRight()
+	return W - padX
+end contentRight
+
+-- A field insets its text by 2 pt. Widen the ones at the menu's content edges so the text meets the bars and panels.
 on mkLabel(parent, txt, sz, wt, col, x, y, w, h, align, tabular)
+	if align is (current application's NSTextAlignmentLeft) and (x = padX or x = padX + CHECK_W) then
+		set x to x - 2
+		set w to w + 2
+	else if align is (current application's NSTextAlignmentRight) and x + w > (my contentRight()) - 0.5 then
+		set w to w + 2
+	end if
 	set f to my newLabel(txt)
 	if tabular then
 		f's setFont:(current application's NSFont's monospacedDigitSystemFontOfSize:sz weight:wt)
@@ -732,14 +853,14 @@ on addViewItem(v)
 end addViewItem
 
 -- Stack one agent's rows on a faint rounded panel, as a single menu item.
-on addSection(rowViews)
+on addSection(rowViews, agentName)
 	if rowViews is {} then return
 	set stackH to 0
 	repeat with rowView in rowViews
 		set stackH to stackH + (my rectH(rowView's frame()))
 	end repeat
 	set v to my mkView(stackH + 2 * SECTION_PAD + SECTION_GAP)
-	my mkRect(v, my tone("panel"), 5, SECTION_GAP / 2, W - 10, stackH + 2 * SECTION_PAD, 8)
+	my mkRect(v, my tone("panel"), padX, SECTION_GAP / 2, W - 2 * padX, stackH + 2 * SECTION_PAD, 8)
 	set y to SECTION_GAP / 2 + SECTION_PAD + stackH
 	repeat with rowView in rowViews
 		set y to y - (my rectH(rowView's frame()))
@@ -747,11 +868,217 @@ on addSection(rowViews)
 		v's addSubview:rowView
 	end repeat
 	my addViewItem(v)
+	set end of agentSections to {agentName, theMenu's itemAtIndex:((theMenu's numberOfItems()) - 1)}
 end addSection
+
+-- ---------------------------------------------------------------- dragging agents
+
+-- Menus deliver no gesture events to a script, so watch the pointer while the menu is open.
+on trackPointer:aTimer
+	if not menuOpen then return
+	set isDown to ((current application's NSEvent's pressedMouseButtons()) as integer) mod 2 is 1
+	-- Nothing to do in the usual case. Keep the timer cheap.
+	if not isDown and not pointerDown then return
+	my pointerStep(isDown, my pointParts(current application's NSEvent's mouseLocation()), my monotonicTime())
+end trackPointer:
+
+on pointParts(pt)
+	try
+		return {(x of pt) as real, (y of pt) as real}
+	on error
+		return {(item 1 of pt) as real, (item 2 of pt) as real}
+	end try
+end pointParts
+
+-- {left, bottom, width, height} on screen, or missing value while the panel has no window
+on sectionFrame(i)
+	set {agentName, mi} to item i of agentSections
+	set v to mi's view()
+	if v is missing value or v's |window|() is missing value then return missing value
+	set fr to v's |window|()'s convertRectToScreen:(v's convertRect:(v's |bounds|()) toView:(missing value))
+	try
+		set corner to my pointParts(origin of fr)
+	on error
+		set corner to my pointParts(item 1 of fr)
+	end try
+	return corner & {my rectW(fr), my rectH(fr)}
+end sectionFrame
+
+on agentAt(pt)
+	repeat with i from 1 to count of agentSections
+		set fr to my sectionFrame(i)
+		if fr is not missing value then
+			set {l, b, frameW, frameH} to fr
+			if item 1 of pt ≥ l and item 1 of pt < l + frameW and item 2 of pt ≥ b and item 2 of pt < b + frameH then return item 1 of item i of agentSections
+		end if
+	end repeat
+	return ""
+end agentAt
+
+on pointerStep(isDown, pt, uptime)
+	if not isDown then
+		set pointerDown to false
+		set pressedAgent to ""
+		if draggedAgent is not "" then my endDrag()
+		return
+	end if
+	if not pointerDown then
+		set pointerDown to true
+		set pressedAgent to ""
+		if not settingsOpen then set pressedAgent to my agentAt(pt)
+		set pressStart to uptime
+		return
+	end if
+	if draggedAgent is not "" then
+		my followPointer(pt)
+		my moveDrag(item 2 of pt)
+		return
+	end if
+	if pressedAgent is "" then return
+	if my agentAt(pt) is not pressedAgent then
+		set pressedAgent to "" -- left the panel before the hold was over
+	else if uptime - pressStart ≥ DRAG_HOLD then
+		my beginDrag(pt)
+	end if
+end pointerStep
+
+on sectionIndex(agentName)
+	repeat with i from 1 to count of agentSections
+		if item 1 of item i of agentSections is agentName then return i
+	end repeat
+	return 0
+end sectionIndex
+
+on beginDrag(pt)
+	set i to my sectionIndex(pressedAgent)
+	if i is 0 then return
+	set draggedAgent to pressedAgent
+	set {agentName, sectionItem} to item i of agentSections
+	set fr to my sectionFrame(i)
+	if fr is not missing value and sectionItem's view()'s |window|() is not missing value then
+		set {l, b, frameW, frameH} to fr
+		set dragWindow to my floatingCopy(sectionItem's view())
+		set dragGrab to {(item 1 of pt) - l - padX, (item 2 of pt) - b - SECTION_GAP / 2}
+		my followPointer(pt)
+		dragWindow's orderFrontRegardless()
+		my startDragTimer(1 / 60)
+	end if
+	-- What stays in the menu marks the place where the panel will land.
+	sectionItem's view()'s setAlphaValue:0.25
+	-- Releasing the button over an action must not run it. The rebuild after the drag restores them.
+	repeat with mi in (theMenu's itemArray()) as list
+		if mi's view() is missing value then mi's setEnabled:false
+	end repeat
+end beginDrag
+
+-- A borderless window above the menu with a picture of the panel. It never takes the mouse.
+on floatingCopy(v)
+	set panelW to W - 2 * padX
+	set panelH to (my rectH(v's |bounds|())) - SECTION_GAP
+	set panelRect to {{padX, SECTION_GAP / 2}, {panelW, panelH}}
+	set rep to v's bitmapImageRepForCachingDisplayInRect:panelRect
+	v's cacheDisplayInRect:panelRect toBitmapImageRep:rep
+	set img to current application's NSImage's alloc()'s initWithSize:{panelW, panelH}
+	img's addRepresentation:rep
+	set win to current application's NSPanel's alloc()'s initWithContentRect:{{0, 0}, {panelW, panelH}} styleMask:(current application's NSWindowStyleMaskNonactivatingPanel) backing:(current application's NSBackingStoreBuffered) defer:false
+	win's setReleasedWhenClosed:false
+	win's setAppearance:(v's effectiveAppearance())
+	win's setOpaque:false
+	win's setBackgroundColor:(current application's NSColor's clearColor())
+	win's setAlphaValue:0.8
+	win's setHasShadow:true
+	win's setIgnoresMouseEvents:true
+	win's setLevel:((current application's NSPopUpMenuWindowLevel) + 1)
+	set backdrop to my mkRect(win's contentView(), current application's NSColor's windowBackgroundColor(), 0, 0, panelW, panelH, 8)
+	backdrop's setBorderColor:(current application's NSColor's separatorColor())
+	backdrop's setBorderWidth:1
+	set imgView to current application's NSImageView's alloc()'s initWithFrame:{{0, 0}, {panelW, panelH}}
+	imgView's setImage:img
+	win's contentView()'s addSubview:imgView
+	return win
+end floatingCopy
+
+on followPointer(pt)
+	if dragWindow is missing value then return
+	dragWindow's setFrameOrigin:{(item 1 of pt) - (item 1 of dragGrab), (item 2 of pt) - (item 2 of dragGrab)}
+end followPointer
+
+-- Past the middle of a neighbour, that neighbour moves to the other side of the dragged panel.
+on moveDrag(pointerY)
+	set i to my sectionIndex(draggedAgent)
+	repeat with stepRef in {-1, 1}
+		set d to contents of stepRef -- a loop variable is a reference and never equals a number
+		set j to i + d
+		if j ≥ 1 and j ≤ (count of agentSections) then
+			set fr to my sectionFrame(j)
+			if fr is not missing value then
+				set middleY to (item 2 of fr) + (item 4 of fr) / 2
+				if (d is -1 and pointerY > middleY) or (d is 1 and pointerY < middleY) then
+					set movedSection to item j of agentSections
+					set {movedName, movedItem} to movedSection
+					set {draggedName, draggedItem} to item i of agentSections
+					set menuIndex to (theMenu's indexOfItem:draggedItem) as integer
+					theMenu's removeItem:movedItem
+					theMenu's insertItem:movedItem atIndex:menuIndex
+					set item j of agentSections to item i of agentSections
+					set item i of agentSections to movedSection
+					return
+				end if
+			end if
+		end if
+	end repeat
+end moveDrag
+
+-- Hidden and absent agents keep their places. The visible ones fill the rest in their new order.
+on endDrag()
+	set draggedAgent to ""
+	if dragWindow is not missing value then
+		dragWindow's orderOut:(missing value)
+		set dragWindow to missing value
+		if menuOpen then my startDragTimer(0.05)
+	end if
+	set newNames to {}
+	repeat with pair in agentSections
+		set end of newNames to item 1 of pair
+	end repeat
+	set oldOrder to my agentOrder()
+	set newOrder to {}
+	set n to 0
+	repeat with nm in oldOrder
+		if (contents of nm) is in newNames then
+			set n to n + 1
+			set end of newOrder to item n of newNames
+		else
+			set end of newOrder to contents of nm
+		end if
+	end repeat
+	if newOrder is not oldOrder then
+		if orderOverride is not missing value then
+			set orderOverride to newOrder
+		else
+			my setPref("agentOrder", newOrder)
+		end if
+		my rearrange()
+	end if
+	if menuOpen then my rebuildMenu()
+end endDrag
+
+-- 20 Hz to notice a press, 60 Hz to follow a drag
+on startDragTimer(secs)
+	my stopDragTimer()
+	set dragTimer to current application's NSTimer's timerWithTimeInterval:secs target:me selector:"trackPointer:" userInfo:(missing value) repeats:true
+	current application's NSRunLoop's mainRunLoop()'s addTimer:dragTimer forMode:(current application's NSRunLoopCommonModes)
+end startDragTimer
+
+on stopDragTimer()
+	if dragTimer is missing value then return
+	dragTimer's invalidate()
+	set dragTimer to missing value
+end stopDragTimer
 
 -- ---------------------------------------------------------------- status title
 
--- icon style: "vbars" | "hbars" | "lowest" | "agent"  (NSUserDefaults iconStyle / iconAgent)
+-- icon style: "vbars" | "hbars" | "lowest" | "agent"  (NSUserDefaults iconStyle)
 -- a saved string pref, returned in its canonical spelling from allowed, else fallback
 -- (comparison ignores case, so a value saved as "agy" before the rename reads as "Agy")
 on prefChoice(k, allowed, fallback)
@@ -769,9 +1096,12 @@ on iconStyle()
 	return my prefChoice("iconStyle", ICON_STYLES, "lowest")
 end iconStyle
 
+-- the top agent in the menu ("" if none)
 on iconAgent()
 	if agentOverride is not missing value then return agentOverride
-	return my prefChoice("iconAgent", AGENTS, "Claude")
+	set names to my presentAgents()
+	if names is {} then return ""
+	return item 1 of names
 end iconAgent
 
 -- colour icon (agent hues) or monochrome (template image / label colour); default colour
@@ -945,7 +1275,7 @@ on menuBarIsDark()
 	end try
 end menuBarIsDark
 
--- three bars (Claude, Codex, Agy); fill = remaining in that agent's widest window
+-- one bar per visible agent, in menu order; fill = remaining in that agent's widest window
 on barsImage(styleName, dk)
 	set visibleAgents to my presentAgents()
 	set n to count of visibleAgents
@@ -1096,24 +1426,115 @@ end toggleColor:
 on toggleCosts:sender
 	set turnOn to not (my costsEnabled())
 	my setPref("costAnalysis", turnOn)
-	set refetchWanted to false
-	if turnOn then
-		my pollFetch()
-		if not (my startFetch()) then set refetchWanted to true
-	end if
+	if turnOn then my fetchAgain()
 end toggleCosts:
+
+-- A running fetch may have skipped what was just turned on. Then run another after it.
+on fetchAgain()
+	my pollFetch()
+	if not (my startFetch()) then set refetchWanted to true
+end fetchAgain
+
+-- Switching an agent off hides it at once, and the collector stops reading it.
+on toggleAgent:sender
+	set agentName to item (((sender's tag()) as integer) + 1) of AGENTS
+	set turnOn to ((sender's state()) as integer) is 1
+	set hiddenNames to {}
+	repeat with nm in my hiddenAgents()
+		if (contents of nm) is not agentName then set end of hiddenNames to contents of nm
+	end repeat
+	if not turnOn then set end of hiddenNames to agentName
+	if hiddenOverride is not missing value then
+		set hiddenOverride to hiddenNames
+	else
+		my setPref("hiddenAgents", hiddenNames)
+	end if
+	my rearrange()
+	if turnOn then my fetchAgain()
+	if menuOpen then my rebuildMenu()
+end toggleAgent:
+
+-- A real checkbox, so that several can be changed without closing the menu.
+on agentCheckbox(agentName)
+	repeat with i from 1 to count of AGENTS
+		if item i of AGENTS is agentName then set tagValue to i - 1
+	end repeat
+	set v to current application's NSView's alloc()'s initWithFrame:{{0, 0}, {200, 24}}
+	set box to current application's NSButton's checkboxWithTitle:agentName target:me action:"toggleAgent:"
+	box's setFrame:{{padX + CHECK_W, 3}, {200 - 2 * padX - CHECK_W, 18}}
+	box's setTag:tagValue
+	set isOn to agentName is not in absentAgents and agentName is not in my hiddenAgents()
+	if isOn then
+		box's setState:(current application's NSControlStateValueOn)
+	else
+		box's setState:(current application's NSControlStateValueOff)
+	end if
+	box's setEnabled:(agentName is not in absentAgents)
+	v's addSubview:box
+	return v
+end agentCheckbox
+
+on chooseRefreshRate:sender
+	set chosen to (round ((sender's doubleValue()) as real)) as integer
+	if stepOverride is not missing value then
+		set stepOverride to chosen
+	else
+		my setPref("refreshStep", chosen)
+	end if
+	((sender's superview())'s viewWithTag:1)'s setStringValue:(my rateText())
+	sender's setAccessibilityValueDescription:(my rateText())
+end chooseRefreshRate:
+
+on rateText()
+	set txt to current application's NSString's stringWithString:(my tr("rate_values"))
+	set txt to txt's stringByReplacingOccurrencesOfString:"%1" withString:((round (OPEN_COOLDOWN * (my refreshScale()))) as text)
+	return (txt's stringByReplacingOccurrencesOfString:"%2" withString:((round (REFRESH_INTERVAL * (my refreshScale()))) as text)) as text
+end rateText
+
+-- Title and current values above the slider, indented like the menu's own items.
+on refreshRateView()
+	set v to my mkView(50)
+	set leftX to padX
+	if my costsEnabled() then set leftX to padX + CHECK_W -- its check mark indents the whole menu
+	set innerW to W - leftX - padX
+	set lastStep to (count of REFRESH_SCALES) - 1
+	set sec to current application's NSColor's secondaryLabelColor()
+	set reg to current application's NSFontWeightRegular
+	set alignL to current application's NSTextAlignmentLeft
+	set alignR to current application's NSTextAlignmentRight
+	my mkLabel(v, my tr("refresh_rate"), 13, reg, current application's NSColor's labelColor(), leftX, 29, 110, 18, alignL, false)
+	set valueLabel to my mkLabel(v, my rateText(), 11, reg, sec, leftX + 90, 30, innerW - 90, 15, alignR, true)
+	valueLabel's setTag:1
+	my mkLabel(v, "½×", 11, reg, sec, leftX, 10, 24, 15, alignL, false)
+	my mkLabel(v, "2×", 11, reg, sec, W - padX - 24, 10, 24, 15, alignR, false)
+	set s to current application's NSSlider's alloc()'s initWithFrame:{{leftX + 26, 7}, {innerW - 52, 22}}
+	s's setControlSize:(current application's NSControlSizeSmall)
+	s's setMinValue:0
+	s's setMaxValue:lastStep
+	s's setNumberOfTickMarks:(lastStep + 1)
+	s's setAllowsTickMarkValuesOnly:true
+	s's setDoubleValue:(my refreshStep())
+	s's setTarget:me
+	s's setAction:"chooseRefreshRate:"
+	s's setToolTip:(my tr("rate_tip"))
+	s's setAccessibilityLabel:(my tr("refresh_rate"))
+	s's setAccessibilityValueDescription:(my rateText())
+	-- The system's tick marks are faint dots, so draw clearer ones below the track.
+	-- The knob's centre stops 5 pt short of each end.
+	repeat with i from 0 to lastStep
+		set tickH to 5
+		if i is DEFAULT_STEP then set tickH to 8 -- the default stands out
+		my mkRect(v, sec, leftX + 30 + i * (innerW - 62) / lastStep, 9 - tickH, 2, tickH, 1)
+	end repeat
+	v's addSubview:s
+	return v
+end refreshRateView
 
 on togglePaceDelta:sender
 	if not (my supportsPaceDelta(my iconStyle())) then return
 	my setPref("paceDelta", not (my paceDeltaEnabled()))
 	my refreshTitle:(missing value)
 end togglePaceDelta:
-
-on chooseAgent:sender
-	my setPref("iconAgent", (sender's representedObject()) as text)
-	my setPref("iconStyle", "agent")
-	my refreshTitle:(missing value)
-end chooseAgent:
 
 on chooseLanguage:sender
 	my setPref("language", (sender's representedObject()) as text)
@@ -1145,7 +1566,6 @@ end languageMenuItem
 
 on iconMenuItem()
 	set styleName to my iconStyle()
-	set agentName to my iconAgent()
 	set ttl to my tr("icon")
 	set m to current application's NSMenu's alloc()'s initWithTitle:ttl
 	m's setAutoenablesItems:false
@@ -1164,12 +1584,10 @@ on iconMenuItem()
 	set hdr to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("agent_to_show")) action:(missing value) keyEquivalent:""
 	hdr's setEnabled:false
 	m's addItem:hdr
-	repeat with nm in AGENTS
-		set mi to my addChoice(m, contents of nm, "chooseAgent:", contents of nm, (styleName is "agent") and ((contents of nm) is agentName))
-		if (contents of nm) is in absentAgents then
-			mi's setEnabled:false
-			mi's setState:(current application's NSControlStateValueOff)
-		end if
+	repeat with nm in my agentOrder()
+		set mi to current application's NSMenuItem's alloc()'s initWithTitle:"" action:(missing value) keyEquivalent:""
+		mi's setView:(my agentCheckbox(contents of nm))
+		m's addItem:mi
 	end repeat
 	set parentItem to current application's NSMenuItem's alloc()'s initWithTitle:ttl action:(missing value) keyEquivalent:""
 	parentItem's setSubmenu:m
@@ -1229,19 +1647,39 @@ on setupItem:sender
 	my buildMenu()
 end setupItem:
 
+on isSettingsMenu(aMenu)
+	if aMenu is missing value or settingsMenu is missing value then return false
+	return (aMenu's isEqual:settingsMenu) as boolean
+end isSettingsMenu
+
 on menuWillOpen:aMenu
+	if my isSettingsMenu(aMenu) then
+		set settingsOpen to true
+		return
+	end if
+	set settingsOpen to false
 	set menuOpen to true
 	my pollFetch()
 	my reloadIfChanged()
-	my startScheduledFetch(OPEN_COOLDOWN, false)
+	my startScheduledFetch(OPEN_COOLDOWN * (my refreshScale()), false)
+	set draggedAgent to ""
+	set pointerDown to true -- the click that opened the menu may still be held
 	my buildMenu()
+	my startDragTimer(0.05)
 	-- idle does not run while the menu tracks; poll the cache in common modes instead
 	set openTimer to current application's NSTimer's timerWithTimeInterval:1 target:me selector:"pollWhileOpen:" userInfo:(missing value) repeats:true
 	current application's NSRunLoop's mainRunLoop()'s addTimer:openTimer forMode:(current application's NSRunLoopCommonModes)
 end menuWillOpen:
 
 on menuDidClose:aMenu
+	if my isSettingsMenu(aMenu) then
+		set settingsOpen to false
+		return
+	end if
+	set settingsOpen to false
 	set menuOpen to false
+	my stopDragTimer()
+	if draggedAgent is not "" then my endDrag()
 	if openTimer is not missing value then
 		openTimer's invalidate()
 		set openTimer to missing value
@@ -1384,7 +1822,7 @@ on headerLayout()
 	set headers to {}
 	set compactHeaders to {}
 	set lastAgent to ""
-	set availableW to W - 2 * padX
+	set availableW to W - 2 * ROW_X
 	repeat with r in usageRows
 		set ag to |agent| of r
 		if ag is not lastAgent then
@@ -1403,7 +1841,7 @@ on headerLayout()
 			set nameW to my fieldWidth(probe, ag, nameFont)
 			set badgeW to 0
 			if planName is not "" then set badgeW to (my fieldWidth(badgeProbe, planName, planFont)) + 6
-			set room to W - padX - (padX + 18 + nameW + badgeW) - 6
+			set room to W - ROW_X - (ROW_X + 18 + nameW + badgeW) - 6
 			if room < availableW then set availableW to room
 			set fullFigures to {apiText, slashText, subText, ratioText}
 			set shortFigures to fullFigures
@@ -1415,7 +1853,7 @@ on headerLayout()
 	end repeat
 	-- Beside the badges first, then on a second line. Shorten large figures before
 	-- moving them, and never go below 10 pt.
-	repeat with placement in {{availableW, 0}, {W - 2 * padX, 21}}
+	repeat with placement in {{availableW, 0}, {W - 2 * ROW_X, 21}}
 		set {roomW, extraH} to contents of placement
 		repeat with candidate in {headers, compactHeaders}
 			repeat with sz in {12, 11, 10.5, 10}
@@ -1436,19 +1874,19 @@ on agentHeader(r, hdr, widths, fontSize, blockW, extraH)
 	if separateAge and my ageText(r) is not "" then set ageH to 15
 	set nameY to ageH + extraH
 	set v to my mkView(26 + nameY)
-	set innerW to W - padX * 2
+	set innerW to W - ROW_X * 2
 	set lab to current application's NSColor's labelColor()
 	set sec to current application's NSColor's secondaryLabelColor()
 	set alignR to current application's NSTextAlignmentRight
 	set wMed to current application's NSFontWeightMedium
 	set wSemi to current application's NSFontWeightSemibold
-	my mkRect(v, my tone(|key| of r), padX, nameY + 9, 8, 8, 4)
-	set nameField to my mkLabel(v, |agent| of r, 13, wSemi, lab, padX + 14, nameY + 4, |nameWidth| of hdr, 17, current application's NSTextAlignmentLeft, false)
+	my mkRect(v, my tone(|key| of r), ROW_X, nameY + 9, 8, 8, 4)
+	set nameField to my mkLabel(v, |agent| of r, 13, wSemi, lab, ROW_X + 14, nameY + 4, |nameWidth| of hdr, 17, current application's NSTextAlignmentLeft, false)
 	set baselineY to nameY + 21 - ((nameField's firstBaselineOffsetFromTop()) as real)
-	set badgeX to padX + 18 + (|nameWidth| of hdr)
+	set badgeX to ROW_X + 18 + (|nameWidth| of hdr)
 	set badgeW to |badgeWidth| of hdr
 	if badgeW > 0 then
-		if badgeW > W - padX - badgeX then set badgeW to W - padX - badgeX
+		if badgeW > W - ROW_X - badgeX then set badgeW to W - ROW_X - badgeX
 		set badge to my mkRect(v, current application's NSColor's clearColor(), badgeX, nameY + 4, badgeW, 17, 4)
 		badge's setBorderColor:sec
 		badge's setBorderWidth:0.8
@@ -1465,7 +1903,7 @@ on agentHeader(r, hdr, widths, fontSize, blockW, extraH)
 		if item 2 of fullParts is not "" then set tipText to item 1 of fullParts & " / " & tipText
 		if item 4 of fullParts is not "" then set tipText to tipText & " " & item 4 of fullParts
 		set tipText to tipText & linefeed & my tr("cost_tip")
-		set edgeX to W - padX
+		set edgeX to W - ROW_X
 		repeat with i from 4 to 1 by -1
 			set colW to item i of widths
 			if item i of parts is not "" then
@@ -1484,16 +1922,47 @@ on agentHeader(r, hdr, widths, fontSize, blockW, extraH)
 			set edgeX to edgeX - colW
 		end repeat
 	end if
-	set tf to my mkLabel(v, "", 11, current application's NSFontWeightRegular, sec, padX + 80, ageY, innerW - 80, 14, alignR, true)
+	set tf to my mkLabel(v, "", 11, current application's NSFontWeightRegular, sec, ROW_X + 80, ageY, innerW - 80, 14, alignR, true)
 	if separateAge and ageH is 0 then tf's setHidden:true
 	set end of ageLabels to {tf, r, separateAge, ageH > 0}
 	return v
 end agentHeader
 
+on menuBusy()
+	return settingsOpen or pressedAgent is not "" or draggedAgent is not ""
+end menuBusy
+
+on rebuildMenu()
+	if my menuBusy() then
+		set rebuildWanted to true
+	else
+		my buildMenu()
+	end if
+end rebuildMenu
+
+on settingsMenuItem()
+	set ttl to my tr("settings")
+	set m to current application's NSMenu's alloc()'s initWithTitle:ttl
+	m's setAutoenablesItems:false
+	m's setDelegate:me
+	m's addItem:(my iconMenuItem())
+	my addChoice(m, my tr("cost_analysis"), "toggleCosts:", "costAnalysis", my costsEnabled())
+	set rateItem to current application's NSMenuItem's alloc()'s initWithTitle:"" action:(missing value) keyEquivalent:""
+	rateItem's setView:(my refreshRateView())
+	m's addItem:(my languageMenuItem())
+	m's addItem:rateItem
+	set settingsMenu to m
+	set parentItem to current application's NSMenuItem's alloc()'s initWithTitle:ttl action:(missing value) keyEquivalent:""
+	parentItem's setSubmenu:m
+	return parentItem
+end settingsMenuItem
+
 on buildMenu()
+	set rebuildWanted to false
 	set curDark to my isDark()
 	set nextMultipleReset to 0
 	theMenu's removeAllItems()
+	set agentSections to {}
 	set ageLabels to {}
 	set resetLabels to {}
 	set footerItem to missing value
@@ -1511,7 +1980,13 @@ on buildMenu()
 		set emptyKey to "loading"
 		if updatedEpoch > 0 then
 			set emptyKey to "no_data"
-			if my presentAgents() is {} then set emptyKey to "no_supported_cli"
+			if my shownAgents() is {} then
+				set emptyKey to "no_agents_shown"
+			else if my presentAgents() is {} then
+				set emptyKey to "no_supported_cli"
+			else if fetchInFlight then
+				set emptyKey to "loading"
+			end if
 		end if
 		my mkLabel(v, my tr(emptyKey), 13, wReg, sec, padX, 6, innerW, 18, alignL, false)
 		my addViewItem(v)
@@ -1569,7 +2044,7 @@ on buildMenu()
 			set ag to (|agent| of r) as text
 			set sb to (|sub| of r) as text
 			if ag is not lastAgent then
-				my addSection(sectionRows)
+				my addSection(sectionRows, lastAgent)
 				set headerIndex to headerIndex + 1
 				set sectionRows to {my agentHeader(contents of r, item headerIndex of headers, widths, fontSize, blockW, extraH)}
 				set lastAgent to ag
@@ -1577,7 +2052,7 @@ on buildMenu()
 			end if
 			if sb is not "" and sb is not lastSub then
 				set v to my mkView(20)
-				my mkLabel(v, sb, 11, wMed, sec, padX, 2, innerW, 14, alignL, false)
+				my mkLabel(v, sb, 11, wMed, sec, ROW_X, 2, W - 2 * ROW_X, 14, alignL, false)
 				set end of sectionRows to v
 				set lastSub to sb
 			end if
@@ -1586,14 +2061,14 @@ on buildMenu()
 				set errorLabel to my errorText(r)
 				set lbl to my windowText(|label| of r)
 				if lbl is not "" then set errorLabel to lbl & " · " & errorLabel
-				my mkLabel(v, "▲ " & errorLabel, 12, wReg, my tone("warnT"), padX, 4, innerW, 16, alignL, false)
+				my mkLabel(v, "▲ " & errorLabel, 12, wReg, my tone("warnT"), ROW_X, 4, W - 2 * ROW_X, 16, alignL, false)
 				set end of sectionRows to v
 			else
 				set stv to |state| of r
 				set v to my mkView(38)
-				my mkLabel(v, my pctText(|remaining| of r), 15, wSemi, my stateText(stv), 2, 6, padX + 40, 20, alignR, true)
-				set cx to padX + 52
-				set cw to W - padX - cx
+				my mkLabel(v, my pctText(|remaining| of r), 15, wSemi, my stateText(stv), ROW_X - 12, 6, 54, 20, alignR, true)
+				set cx to ROW_X + 52
+				set cw to W - ROW_X - cx
 				my mkLabel(v, my windowText(|label| of r), 12, wReg, lab, cx, 18, 80, 16, alignL, false)
 				set tf to my mkLabel(v, "", 11, wReg, sec, cx + 80, 18, cw - 80, 14, alignR, true)
 				set end of resetLabels to {tf, contents of r}
@@ -1601,7 +2076,7 @@ on buildMenu()
 				set end of sectionRows to v
 			end if
 		end repeat
-		my addSection(sectionRows)
+		my addSection(sectionRows, lastAgent)
 	end if
 
 	theMenu's addItem:(current application's NSMenuItem's separatorItem())
@@ -1611,19 +2086,17 @@ on buildMenu()
 		theMenu's addItem:footerItem
 	end if
 	my updateMenuTiming()
-	theMenu's addItem:(my iconMenuItem())
-	my addChoice(theMenu, my tr("cost_analysis"), "toggleCosts:", "costAnalysis", my costsEnabled())
-	theMenu's addItem:(my languageMenuItem())
 	set refreshItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("refresh")) action:"refreshNow:" keyEquivalent:"r"
 	refreshItem's setTarget:me
 	theMenu's addItem:refreshItem
+	theMenu's addItem:(my settingsMenuItem())
 	set quitItem to current application's NSMenuItem's alloc()'s initWithTitle:(my tr("quit")) action:"quitNow:" keyEquivalent:"q"
 	quitItem's setTarget:me
 	theMenu's addItem:quitItem
 end buildMenu
 
 on updateMenuTiming()
-	if nextMultipleReset > 0 and my nowEpoch() ≥ nextMultipleReset then return my buildMenu()
+	if nextMultipleReset > 0 and my nowEpoch() ≥ nextMultipleReset then return my rebuildMenu()
 	repeat with pair in resetLabels
 		set {tf, r} to contents of pair
 		set resetLabel to my resetText(r)
@@ -1632,7 +2105,7 @@ on updateMenuTiming()
 	repeat with pair in ageLabels
 		set {tf, r, separateAge, reservedAge} to contents of pair
 		set ageLabel to my ageText(r)
-		if separateAge and reservedAge is not (ageLabel is not "") then return my buildMenu()
+		if separateAge and reservedAge is not (ageLabel is not "") then return my rebuildMenu()
 		if ageLabel is not "" then set ageLabel to "◷ " & ageLabel
 		if (tf's stringValue() as text) is not ageLabel then tf's setStringValue:ageLabel
 	end repeat
@@ -1645,7 +2118,7 @@ on updateMenuTiming()
 			set cacheElapsed to my cacheAge()
 			if cacheElapsed is missing value then
 				set end of footerParts to my tr("cache_time_unknown")
-			else if cacheElapsed > STALE_AFTER then
+			else if cacheElapsed > my staleLimit() then
 				set end of footerParts to my tr("cache_stale")
 			end if
 		end if
@@ -1717,7 +2190,7 @@ on refreshNow:sender
 	my pollFetch()
 	my startFetch()
 	my reloadIfChanged()
-	if menuOpen then my buildMenu()
+	if menuOpen then my rebuildMenu()
 end refreshNow:
 
 on quitNow:sender

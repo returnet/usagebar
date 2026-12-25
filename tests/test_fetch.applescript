@@ -13,9 +13,117 @@ on check(nm, actual, expected)
 	end if
 end check
 
+-- With no CLI on PATH, each agent is read through its desktop app.
+on testAppSources(f, fixtureDir)
+	set appRoot to fixtureDir & "/apps"
+	set appData to appRoot & "/data"
+	script appFetcher
+		property parent : f
+		property cliNames : {}
+		on cliExists(nm)
+			return nm is in cliNames
+		end cliExists
+		on cacheDir()
+			return appRoot
+		end cacheDir
+		on claudeAppData()
+			return appData
+		end claudeAppData
+		on claudeSnapshotPath()
+			return appRoot & "/snapshot.json"
+		end claudeSnapshotPath
+	end script
+	set f's APP_FOLDERS to {appRoot & "/none", appRoot}
+	do shell script "mkdir -p " & quoted form of appData
+	my check("no CLI or app", {appFetcher's cliCommand("claude"), appFetcher's cliCommand("codex"), appFetcher's cliCommand("agy")}, {"", "", ""})
+	my check("no Agy app is hidden", |absent| of item 1 of (appFetcher's agyRows(0)), true)
+	my check("no Claude app is hidden", |absent| of item 1 of (appFetcher's claudeStoredRows(1000)), true)
+
+	-- Claude's bundled CLI: newest version, either folder layout, then a pause after a failure.
+	set bundled to "/claude.app/Contents/MacOS/claude"
+	do shell script "cd " & quoted form of appData & " && mkdir -p claude-code/1.0" & (text 1 thru -8 of bundled) & " claude-code/2.0/build" & (text 1 thru -8 of bundled) & " && printf '#!/bin/sh\necho run >> \"$0.runs\"\n' > claude-code/1.0" & bundled & " && cp claude-code/1.0" & bundled & " claude-code/2.0/build" & bundled & " && chmod +x claude-code/1.0" & bundled & " claude-code/2.0/build" & bundled & " && touch -t 202001010000 claude-code/1.0 && : > claude-code/note"
+	my check("newest bundled Claude", appFetcher's appBinary("claude") ends with "/claude-code/2.0/build" & bundled, true)
+	set nowE to f's nowEpoch()
+	my check("signed-out bundled Claude", appFetcher's claudeLiveRows(nowE), {})
+	my check("bundled Claude pauses after a failure", appFetcher's claudeLiveRows(nowE), {})
+	my check("bundled Claude ran once", do shell script "wc -l < " & quoted form of (appData & "/claude-code/2.0/build" & bundled & ".runs") & " | tr -d ' '", "1")
+	my check("bundled Claude resumes", appFetcher's claudeCommand(nowE + 1000) is not "", true)
+	set appFetcher's cliNames to {"claude"}
+	my check("CLI wins over the app", appFetcher's claudeCommand(nowE), "claude")
+	set appFetcher's cliNames to {}
+
+	-- Claude's own usage history
+	set historyFile to appData & "/plan-usage-history.json"
+	do shell script "printf %s '{\"version\":2,\"samples\":[{\"t\":500000,\"org\":\"a\",\"u\":{\"fh\":90,\"sd\":91}},{\"t\":1000000,\"org\":\"a\",\"u\":{\"fh\":12,\"sd\":34}}]}' > " & quoted form of historyFile
+	set rows to appFetcher's claudeStoredRows(1060)
+	my check("history windows", {|label| of item 1 of rows, |label| of item 2 of rows}, {"5h", "7d"})
+	my check("history newest sample", {|remaining| of item 1 of rows, |remaining| of item 2 of rows}, {88, 66})
+	my check("history age and unknown reset", {|age| of item 1 of rows, |reset| of item 1 of rows}, {60, 0})
+	set rows to appFetcher's claudeStoredRows(1000 + 18000)
+	my check("history drops an ended 5h window", {count of rows, |label| of item 1 of rows}, {1, "7d"})
+	my check("history expires after a week", |absent| of item 1 of (appFetcher's claudeStoredRows(1000 + 604800)), true)
+	my check("history from the future", appFetcher's claudeAppRows(historyFile, 900), {})
+	set appFetcher's cliNames to {"claude"}
+	do shell script "printf %s '{\"captured_at\":2000,\"rate_limits\":{\"five_hour\":{\"used_percentage\":50}}}' > " & quoted form of (appRoot & "/snapshot.json")
+	my check("newer snapshot wins", |remaining| of item 1 of (appFetcher's claudeStoredRows(4000)), 50)
+	do shell script "printf %s '{\"captured_at\":900,\"rate_limits\":{\"five_hour\":{\"used_percentage\":50}}}' > " & quoted form of (appRoot & "/snapshot.json")
+	my check("newer history wins", |remaining| of item 1 of (appFetcher's claudeStoredRows(4000)), 88)
+	my check("recent snapshot needs no history", |remaining| of item 1 of (appFetcher's claudeStoredRows(1100)), 50)
+	set appFetcher's cliNames to {}
+	do shell script "printf '{\"samples\":[]}' > " & quoted form of historyFile & " && mkdir -p " & quoted form of (appRoot & "/Claude.app/Contents/MacOS") & " && cp /usr/bin/true " & quoted form of (appRoot & "/Claude.app/Contents/MacOS/Claude")
+	my check("Claude app without history", |error| of item 1 of (appFetcher's claudeStoredRows(1100)), "no_data")
+
+	-- ChatGPT's bundled Codex
+	set codexFolder to appRoot & "/ChatGPT.app/Contents/Resources/codex-cli/bin"
+	set codexReply to "#!/bin/sh
+echo '{\"id\":2,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":40,\"windowDurationMins\":300,\"resetsAt\":9000}}}}'"
+	do shell script "mkdir -p " & quoted form of codexFolder & " && printf %s " & quoted form of codexReply & " > " & quoted form of (codexFolder & "/codex") & " && chmod +x " & quoted form of (codexFolder & "/codex")
+	my check("bundled Codex quota", |remaining| of item 1 of (appFetcher's codexRows(1000, true)), 60)
+
+	-- Antigravity's server: a stand-in that checks the token and answers both requests.
+	set serverFolder to appRoot & "/Antigravity.app/Contents/Resources/bin"
+	set fakeServer to "#!/usr/bin/perl
+use IO::Socket::INET;
+$| = 1;
+my ($dir) = map { /^--gemini_dir=(.*)/ } @ARGV;
+my $mode = -e \"$dir/../agy-mode\" ? do { local (@ARGV, $/) = \"$dir/../agy-mode\"; <> } : '';
+exit 3 if $mode eq 'crash';
+my $s = IO::Socket::INET->new(Listen=>5, LocalAddr=>'127.0.0.1') or die;
+print STDERR 'Language server listening on random port at ', $s->sockport, \" for HTTP\\n\";
+open my $pidfile, '>', \"$dir/../agy-pid\"; print $pidfile $$; close $pidfile;
+while (my $c = $s->accept) {
+    my $head = ''; while (my $l = <$c>) { last if $l =~ /^\\r?$/; $head .= $l }
+    read $c, my $body, 2;
+    my ($token) = $head =~ /x-codeium-csrf-token: (\\S+)/i;
+    my ($code, $json) = (200, '{\"userStatus\":{\"email\":\"x\",\"userTier\":{\"name\":\"Google AI Pro\"}}}');
+    $json = '{\"response\":{\"groups\":[{\"buckets\":[{\"bucketId\":\"gemini-weekly\",\"remainingFraction\":0.25,\"resetTime\":\"2026-12-27T05:52:01Z\"},{\"bucketId\":\"gemini-5h\",\"resetTime\":\"2026-12-26T02:56:13Z\"},{\"bucketId\":\"other-5h\",\"remainingFraction\":1}]},{\"buckets\":[{\"bucketId\":\"3p-weekly\"},{\"bucketId\":\"3p-5h\",\"remainingFraction\":1}]}]}}' if $head =~ /RetrieveUserQuotaSummary/;
+    ($code, $json) = (500, '{\"message\":\"You are not logged into Antigravity.\"}') if $mode eq 'out';
+    ($code, $json) = (403, '{}') unless $token && $token eq $ENV{ANTIGRAVITY_SERVER_CSRF_TOKEN};
+    print $c \"HTTP/1.1 $code x\\r\\nContent-Length: \", length $json, \"\\r\\nConnection: close\\r\\n\\r\\n$json\";
+    close $c;
+}"
+	do shell script "mkdir -p " & quoted form of serverFolder & " && printf %s " & quoted form of fakeServer & " > " & quoted form of (serverFolder & "/language_server") & " && chmod +x " & quoted form of (serverFolder & "/language_server")
+	set rows to appFetcher's agyRows(1.7982E+9)
+	my check("Agy app rows", count of rows, 3)
+	my check("Agy app plan", |plan| of item 1 of rows, "Google AI Pro")
+	my check("Agy app spent window", {|label| of item 1 of rows, |remaining| of item 1 of rows}, {"5h", 0})
+	my check("Agy app weekly", {|key| of item 2 of rows, |remaining| of item 2 of rows}, {"agy", 25})
+	my check("Agy app other group", {|key| of item 3 of rows, |label| of item 3 of rows, |remaining| of item 3 of rows}, {"agy2", "5h", 100})
+	my check("Agy server is stopped", do shell script "kill -0 $(cat " & quoted form of (appRoot & "/agy-pid") & ") 2>/dev/null && echo running || echo stopped", "stopped")
+	my check("Agy server log is not kept", do shell script "ls " & quoted form of (appRoot & "/antigravity"), "")
+	do shell script "printf out > " & quoted form of (appRoot & "/agy-mode")
+	my check("Agy app signed out", |error| of item 1 of (appFetcher's agyRows(0)), "signed_out")
+	do shell script "printf crash > " & quoted form of (appRoot & "/agy-mode")
+	my check("Agy app server failure", |error| of item 1 of (appFetcher's agyRows(0)), "read_failed")
+	set f's APP_FOLDERS to {}
+end testAppSources
+
 on run argv
 	set root to do shell script "cd " & quoted form of (POSIX path of ((path to me as text) & "::")) & "/.. && pwd"
 	set f to load script ((root & "/build/UsageBar.app/Contents/Resources/fetch.scpt") as POSIX file)
+
+	set f's APP_FOLDERS to {} -- never the real desktop apps
+	set f's hiddenOverride to {} -- nor the user's choice of agents
 
 	if (count of argv) = 2 then
 		if item 2 of argv is "probe-interrupt" then
@@ -109,9 +217,17 @@ on run argv
 			return installed
 		end cliExists
 
+		on claudeLiveRows(nowE)
+			return {} -- never the real CLI
+		end claudeLiveRows
+
 		on claudeSnapshotPath()
 			return snapshotPath
 		end claudeSnapshotPath
+
+		on claudeAppData()
+			return snapshotPath & ".app"
+		end claudeAppData
 
 		on codexLive()
 			if failCodex then error "fixture failure"
@@ -128,6 +244,8 @@ on run argv
 		end agyRows
 	end script
 	set fixtureFetcher's snapshotPath to tmp
+
+	my testAppSources(f, fixtureDir)
 
 	-- Lock ownership survives stale recovery and a late release by the former owner.
 	set firstOwner to f's takeLock(fixtureDir)
@@ -165,6 +283,16 @@ on run argv
 	set fixtureFetcher's hasCodexLogs to true
 
 	do shell script "printf '%s' " & quoted form of "{\"captured_at\":100,\"rate_limits\":{\"five_hour\":{\"used_percentage\":true,\"resets_at\":1000},\"seven_day\":{\"used_percentage\":55,\"resets_at\":9000}}}" & " > " & quoted form of tmp
+	repeat with expected in {{{"Claude"}, {"Codex", "Agy"}}, {{"Codex", "Agy"}, {"Claude"}}, {{"Claude", "Codex", "Agy"}, {}}}
+		set {hiddenNames, readNames} to contents of expected
+		set f's hiddenOverride to hiddenNames
+		set seenNames to {}
+		repeat with r in fixtureFetcher's collectRows(100)
+			if |agent| of r is not in seenNames then set end of seenNames to |agent| of r
+		end repeat
+		my check("agents switched off are not read", seenNames, readNames)
+	end repeat
+	set f's hiddenOverride to {}
 	set collected to fixtureFetcher's collectRows(100)
 	my check("boolean Claude quota errors", {|agent| of item 1 of collected, |state| of item 1 of collected}, {"Claude", "error"})
 	my check("sibling and other sources keep their quota", {|remaining| of item 2 of collected, |remaining| of item 3 of collected, |remaining| of item 4 of collected}, {45, 83, 75})
@@ -362,6 +490,13 @@ POSIX::_exit(0);"
 	set scan to f's scanUsage("Agy", tmp, tmp, 101, 103, 5)
 	my check("Neon-d unpriced", |lower_bound| of scan, true)
 	my check("read-only including WAL and SHM", do shell script hashCmd, beforeHash)
+
+	set appDir to quoted form of (tmp & "/.gemini/antigravity/conversations")
+	do shell script "mkdir -p " & appDir & " && cp " & quoted form of dbDir & "/fixture.db* " & appDir
+	my check("conversation in both CLI and app counted once", |api_usd| of (f's scanUsage("Agy", tmp, tmp, 101, 102, 5)), 0.0001053)
+	do shell script "cd " & appDir & " && for x in '' -wal -shm; do mv fixture.db$x app.db$x; done"
+	my check("app conversation added", |api_usd| of (f's scanUsage("Agy", tmp, tmp, 101, 102, 5)), 0.0002106)
+	do shell script "rm -r " & appDir
 
 	set fakeBin to tmp & "/probe"
 	do shell script "mkdir " & quoted form of fakeBin
@@ -652,19 +787,42 @@ on testClaudeFiles(f, tempHome, binDir)
 		my writeFixture(snapshotFile, "{\"captured_at\":" & badCapture & ",\"rate_limits\":" & validWindow & "}")
 		my check("wrong capture type " & badCapture, |error| of item 1 of (f's claudeRows(snapshotFile, 100)), "unreadable_snapshot")
 	end repeat
+	my check("no live report falls back", f's claudeLiveRows(1100), {})
+	set stalePath to quoted form of (binDir & "/claude")
+	do shell script "rm " & stalePath
+	-- Only -p /usage may be answered: anything else would send a prompt.
+	my writeFixture(binDir & "/claude", "#!/bin/sh" & linefeed & "[ \"$1 $2\" = '-p /usage' ] && exec /bin/cat \"$HOME/claude.jsonl\"" & linefeed)
+	do shell script "chmod +x " & stalePath
+	set liveHead to "{\"type\":\"system\"}" & linefeed & "{\"type\":\"assistant\",\"usage_report\":{\"rate_limits\":{\"limits\":["
+	my writeFixture(tempHome & "/claude.jsonl", liveHead & "{\"kind\":\"session\",\"percent\":20,\"resets_at\":\"1970-01-01T01:00:00+00:00\"},{\"kind\":\"weekly_all\",\"percent\":6,\"resets_at\":null},{\"kind\":\"weekly_scoped\",\"percent\":99}]}}}" & linefeed)
+	set liveRows to f's claudeLiveRows(1100)
+	my check("live usage gives both windows", {count of liveRows, |label| of item 1 of liveRows, |remaining| of item 1 of liveRows, |reset| of item 1 of liveRows, |age| of item 1 of liveRows, |label| of item 2 of liveRows, |remaining| of item 2 of liveRows, |reset| of item 2 of liveRows}, {2, "5h", 80, 3600, 0, "7d", 94, 0})
+	repeat with badReport in {liveHead, "{\"usage_report\":{\"rate_limits\":null}}", liveHead & "{\"kind\":\"session\",\"percent\":\"x\"}]}}}"}
+		my writeFixture(tempHome & "/claude.jsonl", badReport & linefeed)
+		my check("malformed live usage falls back", f's claudeLiveRows(1100), {})
+	end repeat
+	do shell script "rm " & stalePath & " && ln -s /usr/bin/true " & stalePath
 	my writeFixture(snapshotFile, "{\"captured_at\":100,\"rate_limits\":{}}")
 	my check("valid empty snapshot", |error| of item 1 of (f's claudeRows(snapshotFile, 100)), "no_data")
 	-- five_hour disappears from the snapshot once its window has reset
 	set weeklyOnly to {f's makeRow("Claude", "7d", 37, 9000, 1001, 1100), f's makeRow("Codex", "7d", 5, 9000, 1001, 1100)}
 	set oldCache to snapshotFile & ".old-cache"
 	my writeFixture(oldCache, "{\"updated\":900,\"rows\":[{\"agent\":\"Claude\",\"label\":\"5h\",\"used\":40,\"reset\":1000,\"age\":10,\"error\":\"\"}]}")
-	set kept to f's keepClaudeSession(weeklyOnly, oldCache, 1100)
+	set kept to f's keepClaudeRows(weeklyOnly, oldCache, 1100)
 	my check("reset 5h window stays listed", {count of kept, |label| of item 1 of kept, |remaining| of item 1 of kept, |reset_expired| of item 1 of kept}, {3, "5h", 100, true})
-	set kept to f's keepClaudeSession(weeklyOnly, oldCache, 950)
+	set kept to f's keepClaudeRows(weeklyOnly, oldCache, 950)
 	my check("running 5h window keeps its last value and age", {|remaining| of item 1 of kept, |reset_expired| of item 1 of kept, |age| of item 1 of kept}, {60, false, 60})
-	my check("fresh 5h row wins", count of (f's keepClaudeSession({f's makeRow("Claude", "5h", 1, 2000, 1001, 1100)} & weeklyOnly, oldCache, 1100)), 3)
+	my check("fresh 5h row wins", count of (f's keepClaudeRows({f's makeRow("Claude", "5h", 1, 2000, 1001, 1100)} & weeklyOnly, oldCache, 1100)), 3)
 	my writeFixture(oldCache, "{\"updated\":900,\"rows\":[]}")
-	my check("no earlier 5h row adds nothing", count of (f's keepClaudeSession(weeklyOnly, oldCache, 1100)), 2)
+	my check("no earlier 5h row adds nothing", count of (f's keepClaudeRows(weeklyOnly, oldCache, 1100)), 2)
+	-- A failed live read must not fall back to a snapshot older than the last good rows.
+	my writeFixture(oldCache, "{\"updated\":1000,\"rows\":[{\"agent\":\"Claude\",\"label\":\"5h\",\"used\":20,\"reset\":5000,\"age\":0,\"error\":\"\"},{\"agent\":\"Claude\",\"label\":\"7d\",\"used\":6,\"reset\":9000,\"age\":0,\"error\":\"\"}]}")
+	repeat with oldRead in {f's makeRow("Claude", "7d", 3, 9000, 500, 1100), f's errorRow("Claude", "no_snapshot", "")}
+		set kept to f's keepClaudeRows({contents of oldRead, item 2 of weeklyOnly}, oldCache, 1100)
+		my check("newer published rows beat an older read", {count of kept, |remaining| of item 1 of kept, |remaining| of item 2 of kept, |age| of item 2 of kept, |agent| of item 3 of kept}, {3, 80, 94, 100, "Codex"})
+	end repeat
+	my check("newer read replaces published rows", |remaining| of item 1 of (f's keepClaudeRows({f's makeRow("Claude", "5h", 30, 5000, 1100, 1100)} & weeklyOnly, oldCache, 1100)), 70)
+	my check("absent Claude stays absent", count of (f's keepClaudeRows({f's absentRow("Claude")}, oldCache, 1100)), 1)
 	do shell script "rm " & quoted form of oldCache
 	my writeFixture(snapshotFile, "{\"captured_at\":100,\"rate_limits\":{\"five_hour\":null,\"seven_day\":{\"used_percentage\":37}}}")
 	set rows to f's claudeRows(snapshotFile, 100)

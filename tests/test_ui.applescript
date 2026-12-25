@@ -140,10 +140,10 @@ on checkColumns(ui, secondLine, aPlan)
 		my check(agentName & " shared dollar and slash edges", edges, expectedEdges)
 		if multipleValue is not "" then
 			set multipleField to my headerField(ui, i, multipleValue)
-			my check(agentName & " multiple flush right", my rightEdge(multipleField), 306)
+			my check(agentName & " multiple flush right", my rightEdge(multipleField), 317)
 			my check(agentName & " figures fit", (current application's NSIntersectsRect(subField's frame(), multipleField's frame())) as boolean, false)
 		else
-			my check("98% reserves an empty multiple column", (my rightEdge(subField) < 306) and not (my menuText(ui) contains "x44.7"), true)
+			my check("98% reserves an empty multiple column", (my rightEdge(subField) < 317) and not (my menuText(ui) contains "x44.7"), true)
 		end if
 		set belowBadge to (current application's NSMaxY(dollarField's frame()) as real) ≤ (current application's NSMinY(planField's frame()) as real)
 		my check(agentName & " common line", belowBadge, secondLine)
@@ -157,13 +157,145 @@ on checkColumns(ui, secondLine, aPlan)
 	end repeat
 end checkColumns
 
+on sectionNames(ui)
+	set names to {}
+	repeat with pair in ui's agentSections
+		set end of names to item 1 of pair
+	end repeat
+	return names
+end sectionNames
+
+-- Order, checkboxes and dragging. Panels get fixed frames, since the menu is not on screen.
+on testAgentOrder(ui)
+	set savedState to {ui's usageRows, ui's allRows, ui's absentAgents, ui's styleOverride, ui's agentOverride, ui's menuOpen, ui's fetchInFlight, ui's lastFetchStart}
+	set sharedFields to {|label|:"7d", |remaining|:50, |reset|:3000, |reset_expired|:false, |age|:0, |state|:"ok", |pace|:-1, |sub|:"", |error|:"", |error_detail|:""}
+	set ui's allRows to {{|agent|:"Claude", |group|:"Claude", |key|:"claude"} & sharedFields, {|agent|:"Codex", |group|:"Codex", |key|:"codex"} & sharedFields, {|agent|:"Agy", |group|:"agy Gemini", |key|:"agy"} & sharedFields}
+	set ui's absentAgents to {}
+	set ui's agentOverride to missing value
+	set ui's styleOverride to "agent"
+	set ui's orderOverride to {"Agy", "Claude"}
+	set ui's hiddenOverride to {}
+	my check("missing names follow the saved order", ui's agentOrder(), {"Agy", "Claude", "Codex"})
+	ui's rearrange()
+	ui's buildMenu()
+	my check("panels follow the order", my sectionNames(ui), {"Agy", "Claude", "Codex"})
+	my check("the top agent is the reference", {ui's iconAgent(), ui's heroIndex()}, {"Agy", {1, "Top agent"}})
+
+	script dragUI
+		property parent : ui
+		on sectionFrame(i)
+			return {0, 1000 - 100 * i, 320, 100}
+		end sectionFrame
+	end script
+	set ui's menuOpen to true
+	set ui's settingsOpen to false
+	set ui's pointerDown to true
+	dragUI's pointerStep(true, {10, 950}, 0)
+	dragUI's pointerStep(true, {10, 950}, 10)
+	my check("the click that opened the menu never drags", ui's draggedAgent, "")
+	dragUI's pointerStep(false, {10, 950}, 11)
+	dragUI's pointerStep(true, {10, 950}, 20)
+	dragUI's pointerStep(true, {10, 960}, 21.1)
+	my check("no drag before 1.2 seconds", ui's draggedAgent, "")
+	set ui's rebuildWanted to false
+	ui's rebuildMenu()
+	my check("rebuild waits for a press", ui's rebuildWanted, true)
+	set ui's rebuildWanted to false
+	dragUI's pointerStep(true, {10, 850}, 21.15)
+	dragUI's pointerStep(true, {10, 950}, 30)
+	my check("leaving the panel cancels the hold", ui's draggedAgent, "")
+	dragUI's pointerStep(false, {10, 950}, 31)
+	dragUI's pointerStep(true, {10, 950}, 40)
+	dragUI's pointerStep(true, {10, 950}, 41.25)
+	my check("drag after 1.2 seconds", ui's draggedAgent, "Agy")
+	set {agentName, sectionItem} to item 1 of ui's agentSections
+	my check("the panel's place in the menu is faded", (sectionItem's view()'s alphaValue()) as real, 0.25)
+	set floater to ui's floatingCopy(sectionItem's view())
+	my check("the floating copy lets the mouse through and is see-through", {(floater's ignoresMouseEvents()) as boolean, (floater's alphaValue()) as real < 1, (floater's isVisible()) as boolean}, {true, true, false})
+	set ui's dragWindow to floater
+	set ui's dragGrab to {30, 20}
+	ui's followPointer({430, 520})
+	set {floatX, floatY} to ui's pointParts(item 1 of ((floater's frame()) as list))
+	my check("the floating copy follows the pointer", {floatX, floatY}, {400.0, 500.0})
+	set ui's dragWindow to missing value
+	my check("actions are off during a drag", ((ui's theMenu's itemWithTitle:"Quit UsageBar")'s isEnabled()) as boolean, false)
+	ui's rebuildMenu()
+	my check("rebuild waits for the drag", ui's rebuildWanted, true)
+	dragUI's pointerStep(true, {10, 860}, 43.1)
+	my check("still above the neighbour's middle", my sectionNames(ui), {"Agy", "Claude", "Codex"})
+	dragUI's pointerStep(true, {10, 840}, 43.2)
+	my check("one place down", my sectionNames(ui), {"Claude", "Agy", "Codex"})
+	dragUI's pointerStep(true, {10, 840}, 43.3)
+	my check("no flicker while still", my sectionNames(ui), {"Claude", "Agy", "Codex"})
+	dragUI's pointerStep(true, {10, 740}, 43.4)
+	set menuOrder to {}
+	repeat with pair in ui's agentSections
+		set {agentName, sectionItem} to contents of pair
+		set end of menuOrder to (ui's theMenu's indexOfItem:sectionItem) as integer
+	end repeat
+	my check("bottom place and menu items in step", {my sectionNames(ui), menuOrder}, {{"Claude", "Codex", "Agy"}, {2, 3, 4}})
+	dragUI's pointerStep(false, {10, 740}, 43.5)
+	my check("dropping saves the order", {ui's orderOverride, my sectionNames(ui), ui's draggedAgent, ui's iconAgent()}, {{"Claude", "Codex", "Agy"}, {"Claude", "Codex", "Agy"}, "", "Claude"})
+	my check("actions are back after the drop", ((ui's theMenu's itemWithTitle:"Quit UsageBar")'s isEnabled()) as boolean, true)
+	set ui's settingsOpen to true
+	dragUI's pointerStep(true, {10, 950}, 50)
+	dragUI's pointerStep(true, {10, 950}, 60)
+	my check("no drag under an open Settings submenu", ui's draggedAgent, "")
+	dragUI's pointerStep(false, {10, 950}, 61)
+	set ui's settingsOpen to false
+
+	-- Checkboxes. A running fetch keeps the test from launching one.
+	script runningFetch
+		on isRunning()
+			return true
+		end isRunning
+	end script
+	set ui's fetchTask to runningFetch
+	set ui's lastFetchStart to ui's monotonicTime()
+	set ui's fetchInFlight to true
+	set checkboxMenu to (ui's iconMenuItem())'s submenu()
+	set boxes to {}
+	repeat with i from ((checkboxMenu's numberOfItems()) as integer) - 3 to ((checkboxMenu's numberOfItems()) as integer) - 1
+		set end of boxes to ((checkboxMenu's itemAtIndex:i)'s view()'s subviews())'s objectAtIndex:0
+	end repeat
+	set {firstBox, middleBox, lastBox} to boxes
+	my check("checkboxes in menu order", {(firstBox's title()) as text, (lastBox's title()) as text, (firstBox's state()) as integer}, {"Claude", "Agy", 1})
+	firstBox's setState:0
+	ui's toggleAgent:firstBox
+	my check("switched off", {ui's hiddenOverride, my sectionNames(ui), ui's iconAgent()}, {{"Claude"}, {"Codex", "Agy"}, "Codex"})
+	middleBox's setState:0
+	ui's toggleAgent:middleBox
+	lastBox's setState:0
+	ui's toggleAgent:lastBox
+	my check("everything off", {ui's usageRows, ui's iconAgent(), my menuText(ui) contains "No agents switched on in Settings"}, {{}, "", true})
+	firstBox's setState:1
+	ui's toggleAgent:firstBox
+	my check("switched on again", {ui's hiddenOverride, my sectionNames(ui), ui's refetchWanted}, {{"Codex", "Agy"}, {"Claude"}, true})
+	set ui's refetchWanted to false
+	set ui's fetchTask to missing value
+	set ui's hiddenOverride to {"Codex"}
+	set ui's orderOverride to {"Claude", "Codex", "Agy"}
+	ui's rearrange()
+	ui's buildMenu()
+	set ui's agentSections to {item 2 of ui's agentSections, item 1 of ui's agentSections}
+	ui's endDrag()
+	my check("a hidden agent keeps its place", ui's orderOverride, {"Agy", "Codex", "Claude"})
+	set ui's absentAgents to {"Codex"}
+	my check("absent agent's checkbox is disabled", (((ui's agentCheckbox("Codex"))'s subviews()'s objectAtIndex:0)'s isEnabled()) as boolean, false)
+
+	set ui's orderOverride to {"Claude", "Codex", "Agy"}
+	set ui's hiddenOverride to {}
+	set {ui's usageRows, ui's allRows, ui's absentAgents, ui's styleOverride, ui's agentOverride, ui's menuOpen, ui's fetchInFlight, ui's lastFetchStart} to savedState
+	ui's buildMenu()
+end testAgentOrder
+
 on testCostSwitch(ui)
 	set savedRows to ui's usageRows
 	set ui's usageRows to {{|agent|:"Claude", |group|:"Claude", |key|:"claude", |sub|:"", |label|:"7d", |remaining|:8, |reset|:3000, |reset_expired|:false, |age|:0, |state|:"crit", |pace|:50, |plan|:"Pro", |calculating|:false, |lower_bound|:false, |api_usd|:114.39, |subscription_usd|:2.82}}
 	repeat with isOn in {true, false}
 		set ui's costsOverride to contents of isOn
 		ui's buildMenu()
-		set switchItem to ui's theMenu's itemWithTitle:"Cost analysis"
+		set switchItem to ui's settingsMenu's itemWithTitle:"Cost analysis"
 		my check("cost switch keeps plan and quota", {(switchItem's |state|()) as integer is 1, my menuText(ui) contains "$114.39", my menuText(ui) contains "x40.5", my menuText(ui) contains "Pro", my menuText(ui) contains "8%"}, {contents of isOn, contents of isOn, contents of isOn, true, true})
 	end repeat
 	set ui's costsOverride to true
@@ -184,7 +316,7 @@ on testExtremeText(ui)
 		set brokenRow to {|state|:"error", |label|:"5h", |remaining|:-1, |error|:"cli_error", |error_detail|:"line one" & linefeed & "line two that goes on far past the right edge of the menu"} & codexRow
 		set ui's usageRows to {claudeRow, codexRow, brokenRow, agyRow}
 		ui's buildMenu()
-		my check("huge figures shorten and stay legible", {(my headerField(ui, 1, "≥$999B")'s |font|()'s pointSize() as real) ≥ 10, my rightEdge(my headerField(ui, 2, "≥x99.9T"))}, {true, 306})
+		my check("huge figures shorten and stay legible", {(my headerField(ui, 1, "≥$999B")'s |font|()'s pointSize() as real) ≥ 10, my rightEdge(my headerField(ui, 2, "≥x99.9T"))}, {true, 317})
 		my check("full figures stay in the tooltip", (my headerField(ui, 1, "≥$999B")'s toolTip() as text) contains "≥$999,999,999,999.99 / $987,654,321,098.70", true)
 		set problems to {}
 		set labelCount to 0
@@ -285,7 +417,7 @@ on testHeaderColumns(ui)
 				if (childView's isKindOfClass:(current application's NSTextField)) as boolean then
 					if (childView's stringValue() as text) ends with "%" then
 						set rowCount to rowCount + 1
-						my check("quota row percentage and reset edges", {my rightEdge(childView), my rightEdge(resetField)}, {56, 306})
+						my check("quota row percentage and reset edges", {my rightEdge(childView), my rightEdge(resetField)}, {67, 317})
 						my check("quota row text right aligned", {childView's alignment() as integer, resetField's alignment() as integer}, {2, 2})
 					end if
 				end if
@@ -304,7 +436,7 @@ on testHeaderColumns(ui)
 	my check("unknown keeps API and slash alignment", {my rightEdge(my headerField(ui, 3, "$144.44")), my rightEdge(my headerField(ui, 3, "/"))}, {my rightEdge(my headerField(ui, 2, "$99,999.99")), my rightEdge(my headerField(ui, 2, "/"))})
 	set ui's usageRows to {{|remaining|:100} & claudeRow, agyRow}
 	ui's buildMenu()
-	my check("no multiple uses full width", {my rightEdge(my headerField(ui, 1, "$2.82")), my rightEdge(my headerField(ui, 2, "$3.23"))}, {306, 306})
+	my check("no multiple uses full width", {my rightEdge(my headerField(ui, 1, "$2.82")), my rightEdge(my headerField(ui, 2, "$3.23"))}, {317, 317})
 	set ui's usageRows to savedRows
 	ui's buildMenu()
 end testHeaderColumns
@@ -422,7 +554,7 @@ on runCacheTests(ui, tempDir, fm)
 	my check("header grouped dollars", my menuText(ui) contains "$98,765.40", true)
 	my check("header stale while open", ageField's stringValue() as text, "◷ 11m ago")
 	my check("boxed plan and stale label avoid amount", {(current application's NSIntersectsRect(badgeBox's frame(), amountField's frame())) as boolean, (current application's NSIntersectsRect(ageField's frame(), amountField's frame())) as boolean}, {false, false})
-	my check("ratio aligned to 320 pt menu inset", my rightEdge(ratioField), 306)
+	my check("ratio aligned to the panel inset", my rightEdge(ratioField), 317)
 	my check("amount and age clear ratio", {(current application's NSIntersectsRect(amountField's frame(), ratioField's frame())) as boolean, (current application's NSIntersectsRect(ageField's frame(), ratioField's frame())) as boolean}, {false, false})
 	my check("five-digit dollars fit", (ui's rectW(amountField's frame())) ≥ (amountField's intrinsicContentSize()'s width as real), true)
 	my check("only ratio receives neutral tint", {(amountField's textColor()'s isEqual:(current application's NSColor's labelColor())) as boolean, (ratioField's textColor()'s isEqual:(current application's NSColor's secondaryLabelColor())) as boolean}, {true, true})
@@ -492,8 +624,33 @@ on runCacheTests(ui, tempDir, fm)
 	ui's pollWhileOpen:(missing value)
 
 	ui's displaySlept:(missing value)
+	my testAgentOrder(ui)
+
+	-- Only Refresh, Settings and Quit follow the footer. Settings holds every option.
+	set mainItems to (ui's theMenu's itemArray()) as list
+	set mainTitles to {}
+	repeat with mi in items -3 thru -1 of mainItems
+		set end of mainTitles to (mi's title()) as text
+	end repeat
+	my check("main menu actions", mainTitles, {"Refresh", "Settings", "Quit UsageBar"})
+	set optionTitles to {}
+	repeat with mi in (ui's settingsMenu's itemArray()) as list
+		set end of optionTitles to (mi's title()) as text
+	end repeat
+	my check("settings options", optionTitles, {"Display", "Cost analysis", "Language", ""})
+	my check("settings hold the slider", ((ui's settingsMenu's itemAtIndex:3)'s view()) is not missing value, true)
+
+	-- A rebuild waits while Settings is open, since it would close the submenu.
+	set openSettings to ui's settingsMenu
+	ui's menuWillOpen:openSettings
+	my check("opening Settings keeps the main menu open", {ui's menuOpen, ui's settingsOpen}, {true, true})
+	ui's rebuildMenu()
+	my check("rebuild waits for Settings", {(openSettings's isEqual:(ui's settingsMenu)) as boolean, ui's rebuildWanted}, {true, true})
+	ui's menuDidClose:openSettings
+	my check("closing Settings keeps the main menu open", {ui's menuOpen, ui's settingsOpen}, {true, false})
 	set ui's nowOverride to 1070
 	ui's pollWhileOpen:(missing value)
+	my check("waiting rebuild runs after Settings closes", {(openSettings's isEqual:(ui's settingsMenu)) as boolean, ui's rebuildWanted}, {false, false})
 	my check("open menu countdown follows the clock", my menuText(ui) contains "↻ 1m", true)
 	set ui's nowOverride to 1130
 	ui's pollWhileOpen:(missing value)
@@ -537,7 +694,7 @@ on runCacheTests(ui, tempDir, fm)
 	(ui's fetchTask)'s waitUntilExit()
 	ui's pollWhileOpen:(missing value)
 	set labels to my menuText(ui)
-	my check("tracked success clears the slow state and the all-absent cache renders", {labels contains "No supported CLI installed", labels contains "Loading usage…", labels contains "Fetching…", labels contains "taking longer", ui's fetchTask}, {true, false, false, false, missing value})
+	my check("tracked success clears the slow state and the all-absent cache renders", {labels contains "No supported CLI or app installed", labels contains "Loading usage…", labels contains "Fetching…", labels contains "taking longer", ui's fetchTask}, {true, false, false, false, missing value})
 	my check("all absent hides all agents", ui's presentAgents(), {})
 
 	set worker's taskArguments to {gateFile, "42"}
@@ -560,7 +717,7 @@ on runCacheTests(ui, tempDir, fm)
 
 	set ui's languageOverride to "ko"
 	ui's buildMenu()
-	my check("all absent completes the Korean menu", my menuText(ui) contains "설치된 지원 CLI가 없습니다", true)
+	my check("all absent completes the Korean menu", my menuText(ui) contains "설치된 지원 CLI나 앱이 없습니다", true)
 end runCacheTests
 
 on run
@@ -574,6 +731,26 @@ on run
 	my check("open within cooldown", ui's fetchDue(1059, 1000, ui's OPEN_COOLDOWN, false), false)
 	my check("open after cooldown", ui's fetchDue(1060, 1000, ui's OPEN_COOLDOWN, false), true)
 	my check("intervals", {ui's REFRESH_INTERVAL, ui's OPEN_COOLDOWN}, {300, 60})
+
+	-- refresh interval slider: ten notches from half to double
+	set oldLanguage to ui's languageOverride
+	set ui's languageOverride to "ko"
+	repeat with expected in {{0, 0.5, 600, "열 때 30초 · 평소 150초"}, {4, 0.9, 600, "열 때 54초 · 평소 270초"}, {5, 1, 600, "열 때 60초 · 평소 300초"}, {6, 1.25, 750, "열 때 75초 · 평소 375초"}, {9, 2, 1200, "열 때 120초 · 평소 600초"}, {10, 1, 600, "열 때 60초 · 평소 300초"}, {-1, 1, 600, "열 때 60초 · 평소 300초"}, {"x", 1, 600, "열 때 60초 · 평소 300초"}}
+		set {stepValue, scaleValue, staleSecs, valueText} to contents of expected
+		set ui's stepOverride to stepValue
+		my check("refresh step " & stepValue, {ui's refreshScale() as real, round (ui's staleLimit()), ui's rateText()}, {scaleValue as real, staleSecs, valueText})
+	end repeat
+	set ui's stepOverride to 5
+	set rateView to ui's refreshRateView()
+	set rateSlider to last item of ((rateView's subviews()) as list)
+	my check("slider notches", {(rateSlider's numberOfTickMarks()) as integer, (rateSlider's allowsTickMarkValuesOnly()) as boolean, (rateSlider's integerValue()) as integer}, {10, true, 5})
+	repeat with expected in {{0, "열 때 30초 · 평소 150초"}, {9, "열 때 120초 · 평소 600초"}, {5, "열 때 60초 · 평소 300초"}}
+		set {notch, valueText} to contents of expected
+		rateSlider's setDoubleValue:notch
+		ui's chooseRefreshRate:rateSlider
+		my check("slider notch " & notch, {ui's stepOverride, ((rateView's viewWithTag:1)'s stringValue()) as text}, {notch, valueText})
+	end repeat
+	set ui's languageOverride to oldLanguage
 
 	my check("not suppressed initially", ui's isSuppressed(), false)
 	ui's displaySlept:(missing value)
@@ -656,7 +833,7 @@ on run
 	my check("overall hero stays absolute", ui's heroIndex(), {2, "Tightest limit"})
 	set ui's styleOverride to "agent"
 	my check("Agy delta picks Gemini weekly", ui's percentSelection("agent", true), {3, -8})
-	my check("agent hero stays absolute", ui's heroIndex(), {3, "Selected agent"})
+	my check("agent hero stays absolute", ui's heroIndex(), {3, "Top agent"})
 	set ui's agentOverride to "Claude"
 	my check("selected delta title", ((ui's percentTitle("agent", false))'s |string|()) as text, "● +12%p")
 	my check("selected delta tooltip", ui's titleTooltip("agent"), "Claude 12%p ahead of pace")

@@ -9,8 +9,8 @@ UsageBar is a macOS menu bar app that shows the percentage of quota remaining fo
 
 ## Requirements
 
-- macOS 10.14 Mojave or later is the API minimum based on AppKit's effective appearance and Dark Aqua APIs. This is an API-based estimate of compatibility. Individual CLIs may require a newer macOS version.
-- Install and configure one or more of the optional CLIs you want to monitor (`claude`, `codex`, and `agy`). UsageBar checks its own PATH, which puts `/opt/homebrew/bin` and `/usr/local/bin` first. A missing CLI is hidden from quota rows and bars, and its icon choice is disabled.
+- macOS 10.14 Mojave or later is the API minimum based on AppKit's effective appearance and Dark Aqua APIs. This is an API-based estimate of compatibility. Individual CLIs and apps may require a newer macOS version.
+- For each agent you want to monitor, install and sign in to its CLI (`claude`, `codex` or `agy`) or its desktop app (Claude, ChatGPT or Antigravity). UsageBar looks for CLIs on its own PATH, which starts with `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. It looks for an app in `/Applications` and `~/Applications` only when that agent has no CLI. An agent with neither is hidden from quota rows and bars, and its checkbox under **Agents to show** is disabled.
 
 ## Build, install and run
 
@@ -90,17 +90,23 @@ If you set up the Claude status line only for UsageBar, also remove that setting
 
 **100%** means the quota window is unused. The bar fills to the remaining percentage. The pace tick marks how much quota would remain if you used it evenly through the window. **Running low** means at most 15% remains or the remaining percentage is below the pace tick. **Almost out** takes precedence at 5% or less.
 
-The top summary shows the lowest remaining percentage overall or for the selected agent. The summary and all icon styles consider only the longest available window for each agent. For example, if an agent has 5-hour and weekly windows, its weekly rows are used. For Agy, the summary and icons use the Gemini quota only. The separate Claude / GPT quota is shown in the rows below. The rows below the summary show remaining percentages and reset times for all windows. Snapshot ages and reset countdowns use the current time. The agent header reports when the first quota row's snapshot age is unknown or more than 10 minutes old. The footer shows the last successful cache update, cache status, and refresh progress or failure.
+The top summary shows the lowest remaining percentage overall or for the top agent in the menu. The summary and all icon styles consider only the longest available window for each agent. For example, if an agent has 5-hour and weekly windows, its weekly rows are used. For Agy, the summary and icons use the Gemini quota only. The separate Claude / GPT quota is shown in the rows below. The rows below the summary show remaining percentages and reset times for all windows. Snapshot ages and reset countdowns use the current time. The agent header reports when the first quota row's snapshot age is unknown or more than 10 minutes old. The footer shows the last successful cache update, cache status, and refresh progress or failure.
 
 ![Four icon styles in color and monochrome](docs/images/icons.png)
 
-- **Icon** offers vertical bars, horizontal bars, **Lowest %**, and **Selected agent %**. Each bar shows the lowest remaining percentage for that agent. The percentage styles show the lowest remaining percentage overall or for the selected agent. Choose an agent under **Agent to show** and toggle **Color icon** for color or monochrome.
+The menu ends with **Refresh**, **Settings** and **Quit UsageBar**. All options are under **Settings**:
+
+- **Display** offers vertical bars, horizontal bars, **Lowest %**, and **Top agent %** for the menu bar icon. Each bar shows the lowest remaining percentage for that agent, in menu order. The percentage styles show the lowest remaining percentage overall or for the agent at the top of the menu. Toggle **Color icon** for color or monochrome.
+- **Agents to show**, in the same submenu, has a checkbox for each agent, and the menu stays open while you change them. Only checked agents appear in the menu and icon, and only they are fetched.
+- To reorder agents, open the menu, press and hold an agent's panel for 1.2 seconds until a see-through copy of it lifts off and follows the pointer, then drag it up or down. The order is saved when you let go.
 - **Show vs. pace**, below **Color icon**, is off by default and available in the two percentage styles. It shows the lowest difference between actual and expected remaining quota, in percentage points. **+12%p** means 12 points ahead of pace, **−8%p** means 8 points behind, and **0%p** means on pace. The icon uses the absolute remaining percentage when none of its longest-window candidates has a pace. The top summary always shows the absolute remaining percentage, with its signed pace difference in small type above **left** whenever that window has a pace.
 - **Cost analysis** is on by default. Turn it off to hide the amounts and multiples and stop scanning logs for them. Plan badges and quotas stay. Turning it on starts a refresh.
+- **Refresh interval** has ten notches from half to double (0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5, 1.75 and 2 times). They scale both automatic intervals described below, from 30/150 to 120/600 seconds. The taller notch marks the normal 60/300. The change applies at once.
 - **Language** offers **Automatic (System)**, **English**, and **한국어**. Automatic uses Korean if the first preferred system language is Korean (`ko`, `ko-KR`, …) and English otherwise.
-- **Refresh** (⌘R) requests a refresh immediately. **Quit UsageBar** exits the app.
 
-UsageBar checks for a background refresh at launch and every 10 seconds, or every second while the menu is open. The refresh interval is 300 seconds from the last fetch attempt. Opening the menu requests a fetch after a 60-second cooldown. Manual refresh bypasses the cooldown. Requests made while a refresh is running share that refresh. Background refresh pauses while the display is asleep, the screen saver is active, the screen is locked, or the session is inactive.
+**Refresh** (⌘R) requests a refresh immediately. **Quit UsageBar** exits the app.
+
+UsageBar checks for a background refresh at launch and every 10 seconds, or every second while the menu is open. At the normal setting, the refresh interval is 300 seconds from the last fetch attempt, and opening the menu requests a fetch after a 60-second cooldown. Manual refresh bypasses both. Requests made while a refresh is running share that refresh. Background refresh pauses while the display is asleep, the screen saver is active, the screen is locked, or the session is inactive.
 
 ### Plan and cost
 
@@ -131,7 +137,9 @@ defaults delete local.usagebar.UsageBar agyMonthlyUSD
 
 ### Claude
 
-UsageBar reads `~/.cache/claude-usage/rate_limits.json` when it finds `claude`. A Claude Code `statusLine` command can write the file from the JSON Claude Code provides on stdin. The snapshot has a top-level `captured_at` timestamp and a `rate_limits` object. Either quota window may be omitted. Each included window needs a numeric `used_percentage`. An omitted or null `resets_at` means the reset time is unknown. Timestamps are Unix epoch seconds. Here is a synthetic example. [Claude Code status line reference](https://code.claude.com/docs/en/statusline)
+UsageBar runs `claude -p /usage` with customizations off and reads its structured report. This is a local command that sends no prompt and uses no tokens, and it covers use in the terminal, the desktop app and other devices.
+
+If that fails, UsageBar uses the newer of its last good result and the optional snapshot at `~/.cache/claude-usage/rate_limits.json`. The snapshot is only updated by terminal sessions, so it goes stale while you work in the desktop app. A Claude Code `statusLine` command can write the file from the JSON Claude Code provides on stdin. The snapshot has a top-level `captured_at` timestamp and a `rate_limits` object. Either quota window may be omitted. Each included window needs a numeric `used_percentage`. An omitted or null `resets_at` means the reset time is unknown. Timestamps are Unix epoch seconds. Here is a synthetic example. [Claude Code status line reference](https://code.claude.com/docs/en/statusline)
 
 ```json
 {
@@ -172,6 +180,14 @@ Merge this setting into `~/.claude/settings.json`. If you already have a status 
 }
 ```
 
+### Desktop apps only
+
+When an agent has no CLI, UsageBar reads its desktop app instead. It never reads both.
+
+- **ChatGPT**: runs the `codex` bundled in the app, with the same results as the CLI.
+- **Antigravity**: starts the app's own server for about two seconds, asks it for the quota and plan, and stops it. The app does not need to be open, but you must be signed in to it. The temporary server keeps its files in UsageBar's cache folder, apart from the app's data.
+- **Claude**: runs the Claude Code bundled in the app if it is signed in on its own. Usually it is not, because the app signs it in only for its own sessions. UsageBar then reads the usage history the app saves in `~/Library/Application Support/Claude/plan-usage-history.json`. The app adds to it only when it checks usage itself, such as at launch. The menu therefore shows the age of the figures and no reset times or plan name. The 5h row is hidden once the last entry is over five hours old. For live figures, install the Claude Code CLI and sign in once.
+
 ### Codex and Agy
 
 - **Codex** requests `account/rateLimits/read` from `codex app-server`. If the live call produces no usable response or no window rows, it looks for the newest complete `token_count` event with a valid timestamp and a usable quota window in the tails of the five most recently modified `~/.codex/sessions/*/*/*/rollout-*.jsonl` logs.
@@ -179,20 +195,21 @@ Merge this setting into `~/.claude/settings.json`. If you already have a status 
 
 ## Privacy and permissions
 
-UsageBar makes no direct network requests. The CLIs manage their own authentication and network activity. UsageBar requires neither Accessibility nor Screen Recording permission.
+UsageBar makes no direct network requests. The CLIs and app components it runs manage their own authentication and network activity. UsageBar talks to the temporary Antigravity server only on this Mac, using a random token it makes for that run. UsageBar requires neither Accessibility nor Screen Recording permission.
 
-The collector reads the Claude snapshot and estimates usage from local Claude project logs, Codex rollout logs and read-only Agy conversation databases. It gets plan names from `claude auth status --json`, Codex rate limits and Agy's status line. At most once a day, it starts Agy in a private empty folder without sending any keys. The status line command filters account information in memory and writes only the validated plan name to a temporary file. UsageBar never opens credential files or the keychain.
+The collector reads the Claude snapshot or app usage history and estimates usage from local Claude project logs, Codex rollout logs and read-only Agy conversation databases. It gets plan names from `claude auth status --json`, Codex rate limits and Agy's status line. At most once a day, it starts Agy in a private empty folder without sending any keys. The status line command filters account information in memory and writes only the validated plan name to a temporary file. UsageBar never opens credential files or the keychain.
 
-`~/Library/Caches/UsageBar/` holds quota and cost data in `usage.json`, the last Agy plan and check time, scan progress and refresh locks. The scan cache includes local paths, timestamps, identifiers, hashes, offsets and token counts. It excludes conversation text and account details. Preferences use the `local.usagebar.UsageBar` defaults domain. The optional Claude status line writes its snapshot separately.
+`~/Library/Caches/UsageBar/` holds quota and cost data in `usage.json`, the last Agy plan and check time, the temporary Antigravity server's files, scan progress and refresh locks. The scan cache includes local paths, timestamps, identifiers, hashes, offsets and token counts. It excludes conversation text and account details. Preferences use the `local.usagebar.UsageBar` defaults domain. The optional Claude status line writes its snapshot separately.
 
 ## Troubleshooting
 
 | Menu label or symptom | Meaning and what to check |
 | --- | --- |
-| **Not installed**, or an agent is hidden and its icon choice disabled | UsageBar could not find the CLI on its PATH. Check where it is installed, then refresh. This status is normally hidden with the agent. |
-| **No snapshot** | The Claude snapshot file was missing. Check the configured command and send a prompt in Claude Code. |
+| **Not installed**, or an agent is hidden and its checkbox disabled | UsageBar found neither the CLI on its PATH nor the desktop app. Check where it is installed, then refresh. This status is normally hidden with the agent. |
+| **No snapshot** | `claude -p /usage` returned no quota and the snapshot file was missing. Check that the command works in a terminal. If you use a snapshot, check the configured command and send a prompt in Claude Code. |
 | **Couldn’t read snapshot** | UsageBar needs a readable UTF-8 JSON file of at most 1 MiB with a numeric `captured_at` and a `rate_limits` object. Check its JSON and compare it with the example. |
-| **No data** | Claude had no supported quota windows, or Codex returned no windows from live data or logs. Check CLI configuration and try a session that produces usage data. |
+| **Sign in to the app first** | The Antigravity app is signed out. Open it and sign in, then refresh. |
+| **No data** | Claude had no supported quota windows, the Claude app has not saved any usage yet, or Codex returned no windows from live data or logs. Check CLI configuration and try a session that produces usage data. |
 | **Timed out** | The Agy command timed out. Check whether `agy -p /usage` completes in a terminal. A Codex live timeout falls back to logs and may appear as **No data**. |
 | **agy error (n)** | Agy exited with an error. The number is its exit status. Run `agy -p /usage` to inspect its output. |
 | **Couldn’t parse output** | Agy returned no recognized quota rows. Check that its output includes the expected groups and tab-separated quota fields. |
@@ -200,6 +217,6 @@ The collector reads the Claude snapshot and estimates usage from local Claude pr
 | **Couldn’t read usage**, **Couldn’t read reset time**, or **Couldn’t read usage window** | A quota, reset timestamp, or window duration had an invalid value. Check for numeric fields in the source data. |
 | **Reset time unknown** or **Reset · awaiting update** | The reset timestamp was unavailable, or the cached window has expired. The displayed quota remains at its last collected value until the next successful update. |
 | **Loading usage…** | The first successful cache update is pending. |
-| **No supported CLI installed** | The collector found none of the supported CLIs. |
+| **No supported CLI or app installed** | The collector found none of the supported CLIs or apps. |
 
 See the [developer guide](docs/DEVELOPMENT.md) for the cache schema, tests, and previews.
