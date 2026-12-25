@@ -27,16 +27,25 @@ on writeCacheFile(cacheFile, jsonText, stamp, atomicWrite)
 	if not (changed as boolean) then error "Could not set test cache modification time"
 end writeCache
 
+-- Agent rows sit one level deeper, inside their panel's menu item.
+on fieldTexts(v)
+	set labels to {}
+	repeat with childView in (v's subviews() as list)
+		if (childView's isKindOfClass:(current application's NSTextField)) as boolean then
+			set end of labels to (childView's stringValue()) as text
+		else if not ((childView's isKindOfClass:(current application's NSBox)) as boolean) then
+			set labels to labels & my fieldTexts(childView)
+		end if
+	end repeat
+	return labels
+end fieldTexts
+
 on menuText(ui)
 	set labels to {}
 	repeat with mi in ((ui's theMenu)'s itemArray() as list)
 		set end of labels to (mi's title()) as text
 		set v to mi's view()
-		if v is not missing value then
-			repeat with childView in (v's subviews() as list)
-				if (childView's isKindOfClass:(current application's NSTextField)) as boolean then set end of labels to (childView's stringValue()) as text
-			end repeat
-		end if
+		if v is not missing value then set labels to labels & my fieldTexts(v)
 	end repeat
 	set textArray to current application's NSArray's arrayWithArray:labels
 	return (textArray's componentsJoinedByString:linefeed) as text
@@ -73,6 +82,122 @@ on cleanCacheTests(ui, fm, tempDir, defaultsObj, domainName, originalArgs)
 	defaultsObj's removeVolatileDomainForName:domainName
 	defaultsObj's setVolatileDomain:originalArgs forName:domainName
 end cleanCacheTests
+
+on testMultiples(ui)
+	set normal to {|calculating|:false, |lower_bound|:false, |subscription_usd|:1}
+	repeat with example in {{0, false, "x0.0", "critT"}, {0.96, false, "x0.9", "critT"}, {0.9999, false, "x0.9", "critT"}, {1, false, "x1.0", "multipleGreen"}, {1.09, false, "x1.0", "multipleGreen"}, {12345.69, false, "x12,345.6", "multipleGreen"}, {2.3, true, "≥x2.3", "multipleGreen"}, {0.96, true, "≥x0.9", "secondary"}}
+		set {apiValue, isBound, expectedText, expectedTone} to contents of example
+		set sampleRow to {|api_usd|:apiValue, |lower_bound|:isBound} & normal
+		my check("multiple and colour " & expectedText, ui's multipleDisplay(sampleRow), {expectedText, expectedTone})
+	end repeat
+	my check("ratio uses unrounded prices", ui's multipleDisplay({|api_usd|:138.21, |subscription_usd|:3.10} & normal), {"x44.5", "multipleGreen"})
+	repeat with invalidRow in {{|subscription_usd|:0}, {|subscription_usd|:-1}, {|api_usd|:-1}, {|calculating|:true}}
+		my check("no multiple without usable costs", ui's multipleDisplay((contents of invalidRow) & {|api_usd|:1} & normal), {"", ""})
+	end repeat
+	set savedRows to ui's usageRows
+	set sample to {|agent|:"Claude", |label|:"7d", |state|:"ok", |reset|:2000, |reset_expired|:false, |remaining|:97.9}
+	set shortRow to {|label|:"5h", |remaining|:100} & sample
+	set longRow to {|label|:"30d", |remaining|:0, |reset|:5000} & sample
+	set ui's usageRows to {shortRow}
+	my check("5h cannot enable multiple", ui's multipleReset("Claude"), 0)
+	set ui's usageRows to {shortRow, sample, longRow}
+	my check("weekly 97.9 shows even with longer window", ui's multipleReset("Claude"), 2000)
+	repeat with excluded in {{|remaining|:98}, {|remaining|:100}, {|reset|:0}, {|reset|:1000}, {|reset_expired|:true}}
+		set ui's usageRows to {longRow, (contents of excluded) & sample}
+		my check("weekly threshold and invalid resets suppress multiple", ui's multipleReset("Claude"), 0)
+	end repeat
+	set ui's usageRows to {{|agent|:"Agy", |group|:"agy Claude/GPT"} & sample, {|agent|:"Agy", |group|:"agy Gemini", |remaining|:98} & sample}
+	my check("only Gemini weekly controls Agy multiple", ui's multipleReset("Agy"), 0)
+	set ui's usageRows to savedRows
+end testMultiples
+
+on headerField(ui, n, txt)
+	set ageField to item 1 of item n of (ui's ageLabels)
+	repeat with fieldView in (ageField's superview()'s subviews() as list)
+		if (fieldView's isKindOfClass:(current application's NSTextField)) as boolean then
+			if (fieldView's stringValue() as text) is txt then return contents of fieldView
+		end if
+	end repeat
+	error "Missing header field " & txt
+end headerField
+
+on rightEdge(fieldView)
+	return (current application's NSMaxX(fieldView's frame())) as real
+end rightEdge
+
+on checkColumns(ui, secondLine, aPlan)
+	set expectedEdges to {}
+	set examples to {{"Claude", "Pro", "≥$114.39", "$2.82", "≥x40.5"}, {"Codex", aPlan, "$99,999.99", "$100.00", "x999.9"}, {"Agy", "AI Pro", "$144.44", "$3.23", ""}}
+	repeat with i from 1 to 3
+		set {agentName, planName, apiValue, subValue, multipleValue} to item i of examples
+		set nameField to my headerField(ui, i, agentName)
+		set planField to my headerField(ui, i, planName)
+		set dollarField to my headerField(ui, i, apiValue)
+		set slashField to my headerField(ui, i, "/")
+		set subField to my headerField(ui, i, subValue)
+		set edges to {my rightEdge(dollarField), my rightEdge(slashField), my rightEdge(subField)}
+		if i = 1 then set expectedEdges to edges
+		my check(agentName & " shared dollar and slash edges", edges, expectedEdges)
+		if multipleValue is not "" then
+			set multipleField to my headerField(ui, i, multipleValue)
+			my check(agentName & " multiple flush right", my rightEdge(multipleField), 306)
+			my check(agentName & " figures fit", (current application's NSIntersectsRect(subField's frame(), multipleField's frame())) as boolean, false)
+		else
+			my check("98% reserves an empty multiple column", (my rightEdge(subField) < 306) and not (my menuText(ui) contains "x44.7"), true)
+		end if
+		set belowBadge to (current application's NSMaxY(dollarField's frame()) as real) ≤ (current application's NSMinY(planField's frame()) as real)
+		my check(agentName & " common line", belowBadge, secondLine)
+		my check(agentName & " badge follows name", (current application's NSMinX(planField's frame()) as real) - (my rightEdge(nameField)), 7)
+		my check(agentName & " badge avoids figures", (current application's NSIntersectsRect(planField's frame(), dollarField's frame())) as boolean, false)
+		set planWidth to ui's rectW(planField's frame())
+		planField's sizeToFit()
+		my check(agentName & " badge text fits", (ui's rectW(planField's frame())) ≤ planWidth, true)
+		set ageField to item 1 of item i of (ui's ageLabels)
+		if (ageField's stringValue() as text) is not "" then my check("stale age below figures", (current application's NSMaxY(ageField's frame()) as real) ≤ (current application's NSMinY(dollarField's frame()) as real), true)
+	end repeat
+end checkColumns
+
+on testHeaderColumns(ui)
+	set savedRows to ui's usageRows
+	set sharedFields to {|label|:"7d", |reset|:3000, |reset_expired|:false, |age|:0, |state|:"ok", |sub|:"", |pace|:-1, |calculating|:false, |lower_bound|:false}
+	set claudeRow to {|agent|:"Claude", |group|:"Claude", |key|:"claude", |remaining|:8, |plan|:"Pro", |api_usd|:114.39, |subscription_usd|:2.82, |lower_bound|:true, |age|:800} & sharedFields
+	set codexRow to {|agent|:"Codex", |group|:"Codex", |key|:"codex", |remaining|:51, |plan|:"Pro 100", |api_usd|:99999.99, |subscription_usd|:100} & sharedFields
+	set agyRow to {|agent|:"Agy", |group|:"agy Gemini", |key|:"agy", |remaining|:98, |plan|:"AI Pro", |api_usd|:144.44, |subscription_usd|:3.23} & sharedFields
+	set ui's usageRows to {claudeRow, codexRow, agyRow}
+	ui's buildMenu()
+	my checkColumns(ui, false, "Pro 100")
+	set rowCount to 0
+	repeat with pair in (ui's resetLabels)
+		set resetField to item 1 of pair
+		set rowView to resetField's superview()
+		if (ui's rectH(rowView's frame())) = 38 then
+			repeat with childView in (rowView's subviews() as list)
+				if (childView's isKindOfClass:(current application's NSTextField)) as boolean then
+					if (childView's stringValue() as text) ends with "%" then
+						set rowCount to rowCount + 1
+						my check("quota row percentage and reset edges", {my rightEdge(childView), my rightEdge(resetField)}, {56, 306})
+						my check("quota row text right aligned", {childView's alignment() as integer, resetField's alignment() as integer}, {2, 2})
+					end if
+				end if
+			end repeat
+		end if
+	end repeat
+	my check("all quota rows measured", rowCount, 3)
+	set longPlan to "A very long subscription plan name"
+	set ui's usageRows to {claudeRow, {|plan|:longPlan} & codexRow, agyRow}
+	ui's buildMenu()
+	my checkColumns(ui, true, longPlan)
+	set ui's usageRows to {{|calculating|:true} & claudeRow, codexRow, {|subscription_usd|:-1} & agyRow}
+	ui's buildMenu()
+	set subEdge to my rightEdge(my headerField(ui, 2, "$100.00"))
+	my check("pending and unknown align with subscription", {my rightEdge(my headerField(ui, 1, "Calculating…")), my rightEdge(my headerField(ui, 3, "–"))}, {subEdge, subEdge})
+	my check("unknown keeps API and slash alignment", {my rightEdge(my headerField(ui, 3, "$144.44")), my rightEdge(my headerField(ui, 3, "/"))}, {my rightEdge(my headerField(ui, 2, "$99,999.99")), my rightEdge(my headerField(ui, 2, "/"))})
+	set ui's usageRows to {{|remaining|:100} & claudeRow, agyRow}
+	ui's buildMenu()
+	my check("no multiple uses full width", {my rightEdge(my headerField(ui, 1, "$2.82")), my rightEdge(my headerField(ui, 2, "$3.23"))}, {306, 306})
+	set ui's usageRows to savedRows
+	ui's buildMenu()
+end testHeaderColumns
 
 on runCacheTests(ui, tempDir, fm)
 	set cacheFile to tempDir & "/usage.json"
@@ -162,6 +287,45 @@ on runCacheTests(ui, tempDir, fm)
 	ui's pollWhileOpen:(missing value)
 	my check("next good file recovers at the rejected stamp", {ui's updatedEpoch, ui's absentAgents, ui's cacheReadFailed}, {1010, {}, false})
 	my check("legacy row without pace renders the full menu", {|pace| of item 1 of (ui's usageRows), my menuText(ui) contains "75%", my menuText(ui) contains "Pace · expected if used evenly"}, {-1, true, true})
+	my check("legacy cache hides cost legend", my menuText(ui) contains "API estimate", false)
+	set unsafeRow to quotaFields & ",\"plan\":\"private@example.invalid\",\"calculating\":false,\"api_usd\":1,\"subscription_usd\":1,\"lower_bound\":false}"
+	my writeCache(cacheFile, "{\"updated\":1010,\"rows\":[" & unsafeRow & "]}", badStamp)
+	ui's pollWhileOpen:(missing value)
+	my check("unsafe cached plan omitted while quota survives", {my menuText(ui) contains "private@", my menuText(ui) contains "75%", |plan| of item 1 of (ui's usageRows)}, {false, true, ""})
+	my testMultiples(ui)
+	set costRow to "{\"group\":\"Claude\",\"agent\":\"Claude\",\"key\":\"claude\",\"sub\":\"\",\"label\":\"5h\",\"used\":0,\"remaining\":100,\"state\":\"ok\",\"reset\":2000,\"age\":0,\"plan\":\"An unusually long subscription plan name\",\"calculating\":false,\"api_usd\":12345.67,\"subscription_usd\":98765.4,\"lower_bound\":true}"
+	set weeklyRow to "{\"group\":\"Claude\",\"agent\":\"Claude\",\"key\":\"claude\",\"sub\":\"\",\"label\":\"7d\",\"used\":2.1,\"remaining\":97.9,\"state\":\"ok\",\"reset\":1800,\"age\":0}"
+	my writeCache(cacheFile, "{\"updated\":1010,\"rows\":[" & costRow & "," & weeklyRow & "]}", badStamp)
+	ui's pollWhileOpen:(missing value)
+	set ui's nowOverride to 1670
+	ui's updateMenuTiming()
+	set ageField to item 1 of item 1 of (ui's ageLabels)
+	set amountField to my headerField(ui, 1, "≥$12,345.67")
+	set ratioField to my headerField(ui, 1, "≥x0.1")
+	set planField to my headerField(ui, 1, "An unusually long subscription plan name")
+	repeat with boxView in (ageField's superview()'s subviews() as list)
+		if (boxView's isKindOfClass:(current application's NSBox)) as boolean then
+			if (boxView's borderWidth() as real) > 0 then set badgeBox to contents of boxView
+		end if
+	end repeat
+	my check("header grouped dollars", my menuText(ui) contains "$98,765.40", true)
+	my check("header stale while open", ageField's stringValue() as text, "◷ 11m ago")
+	my check("boxed plan and stale label avoid amount", {(current application's NSIntersectsRect(badgeBox's frame(), amountField's frame())) as boolean, (current application's NSIntersectsRect(ageField's frame(), amountField's frame())) as boolean}, {false, false})
+	my check("ratio aligned to 320 pt menu inset", my rightEdge(ratioField), 306)
+	my check("amount and age clear ratio", {(current application's NSIntersectsRect(amountField's frame(), ratioField's frame())) as boolean, (current application's NSIntersectsRect(ageField's frame(), ratioField's frame())) as boolean}, {false, false})
+	my check("five-digit dollars fit", (ui's rectW(amountField's frame())) ≥ (amountField's intrinsicContentSize()'s width as real), true)
+	my check("only ratio receives neutral tint", {(amountField's textColor()'s isEqual:(current application's NSColor's labelColor())) as boolean, (ratioField's textColor()'s isEqual:(current application's NSColor's secondaryLabelColor())) as boolean}, {true, true})
+	my check("long plan tooltip", planField's toolTip() as text, "An unusually long subscription plan name")
+	my check("cost explanation", (amountField's toolTip() as text) contains "Weekly" and (ratioField's toolTip() as text) contains "divided by" and my menuText(ui) contains "max of used, pace", true)
+	set ui's nowOverride to 1800
+	ui's updateMenuTiming()
+	my check("weekly reset hides ratio while open but keeps both amounts", {my menuText(ui) contains "≥x", my menuText(ui) contains "≥$12,345.67", my menuText(ui) contains "$98,765.40"}, {false, true, true})
+	my check("unknown subscription", ui's costParts({|calculating|:false, |lower_bound|:false, |api_usd|:0, |subscription_usd|:-1}), {"$0.00", "/", "–"})
+	set ui's languageOverride to "ko"
+	my check("calculating in Korean", ui's costParts({|calculating|:true}), {"", "", "계산 중…"})
+	set ui's languageOverride to "en"
+	set ui's nowOverride to 1010
+	my testHeaderColumns(ui)
 
 	-- These JSON documents have equal lengths and all writes reuse the same mtime.
 	my writeCache(cacheFile, "{\"updated\":1011,\"rows\":[" & legacyRow & "]}", badStamp - 1)

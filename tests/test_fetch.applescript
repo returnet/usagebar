@@ -18,6 +18,10 @@ on run argv
 	set f to load script ((root & "/build/UsageBar.app/Contents/Resources/fetch.scpt") as POSIX file)
 
 	if (count of argv) = 2 then
+		if item 2 of argv is "probe-interrupt" then
+			set f's PATH_PREFIX to "INTERRUPT=1 PATH=" & quoted form of ((item 1 of argv) & "/probe:/bin:/usr/bin") & " "
+			return f's probeAgy(item 1 of argv)
+		end if
 		-- Each child runs the compiled entry point with its own CLI search path.
 		set fixtureHome to item 1 of argv
 		if f's claudeSnapshotPath() is not fixtureHome & "/.cache/claude-usage/rate_limits.json" then error "collector home was not isolated"
@@ -167,6 +171,7 @@ on run argv
 	set fixtureFetcher's failCodex to true
 	set collected to fixtureFetcher's collectRows(100)
 	my check("source exception stays with Codex", {|agent| of item 3 of collected, |state| of item 3 of collected, |remaining| of item 4 of collected}, {"Codex", "error", 75})
+	my testAccounting(f, fixtureDir, root)
 	do shell script "rm -rf " & quoted form of fixtureDir
 
 	my check("deadline preserves command output", f's runWithDeadline("printf ok", 5), "ok")
@@ -190,6 +195,224 @@ end run
 on writeFixture(filePath, fixtureText)
 	do shell script "printf %s " & quoted form of fixtureText & " > " & quoted form of filePath
 end writeFixture
+
+on creditEvent(percent, hasCredits, total)
+	return "{\"timestamp\":\"1970-01-01T00:01:40Z\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":" & percent & "},\"secondary\":null,\"credits\":{\"has_credits\":" & hasCredits & ",\"unlimited\":false}},\"info\":{\"last_token_usage\":{\"input_tokens\":100000,\"cached_input_tokens\":0,\"output_tokens\":0},\"total_token_usage\":{\"total_tokens\":" & total & "}}}}" & linefeed
+end creditEvent
+
+on testAccounting(f, tmp, root)
+	set week to f's makeRow("Claude", "7d", 20, 1104800, 0, 600000)
+	set shortRow to f's makeRow("Claude", "5h", 20, 601000, 0, 600000)
+	set longRow to f's makeRow("Claude", "30d", 20, 2593000, 0, 600000)
+	set unknownWeek to f's makeRow("Claude", "7d", 20, missing value, 0, 600000)
+	my check("5h only uses trailing week", item 1 of (f's accountingPeriod({shortRow}, "Claude", 600000)), -4800)
+	my check("5h and 7d use weekly reset", item 1 of (f's accountingPeriod({shortRow, week}, "Claude", 600000)), 500000)
+	my check("30d cannot override 7d", item 1 of (f's accountingPeriod({shortRow, week, longRow}, "Claude", 600000)), 500000)
+	my check("unknown weekly reset ignores 30d", item 1 of (f's accountingPeriod({unknownWeek, longRow}, "Claude", 600000)), -4800)
+	my check("expired reset falls back", item 1 of (f's accountingPeriod({shortRow, week}, "Claude", 1200000)), 595200)
+	set gem to f's makeRow("agy Gemini", "7d", 20, 1104800, 0, 600000)
+	set otherGroup to f's makeRow("agy Claude/GPT", "7d", 20, 1105800, 0, 600000)
+	my check("one Agy period from Gemini", item 1 of (f's accountingPeriod({otherGroup, gem}, "Agy", 600000)), 500000)
+	my check("Agy without Gemini weekly uses trailing week", item 1 of (f's accountingPeriod({otherGroup}, "Agy", 600000)), -4800)
+	my check("ProLite half month", |subscription_usd| of (f's planDetails("Codex", "prolite", missing value, 1314900)), 50)
+	set belowPace to {f's makeRow("Claude", "7d", 25, 604800, 0, 302400), f's makeRow("agy Claude/GPT", "7d", 90, 604800, 0, 302400), f's makeRow("agy Gemini", "7d", 75, 604800, 0, 302400)}
+	my check("below pace charges elapsed time", item 2 of (f's accountingPeriod(belowPace, "Claude", 302400)), 302400)
+	my check("above pace charges quota used, Gemini row for Agy", item 2 of (f's accountingPeriod(belowPace, "Agy", 302400)), 453600)
+	my check("no weekly row charges seven days", item 2 of (f's accountingPeriod(belowPace, "Codex", 302400)), 604800)
+	my check("expired weekly row charges seven days", item 2 of (f's accountingPeriod({f's makeRow("Claude", "7d", 25, 100, 0, 302400)}, "Claude", 302400)), 604800)
+	my check("unknown plan", |subscription_usd| of (f's planDetails("Codex", "Enterprise", missing value, 3600)), -1)
+	my check("ambiguous Max", |subscription_usd| of (f's planDetails("Claude", "max", missing value, 3600)), -1)
+	my check("ambiguous Ultra", |subscription_usd| of (f's planDetails("Agy", "Google AI Ultra", missing value, 3600)), -1)
+	my check("monthly override", |subscription_usd| of (f's planDetails("Claude", "max", 42, 2629800)), 42)
+	repeat with ag in {"Claude", "Codex", "Agy"}
+		my check("invalid " & ag & " tier rejected", |plan| of (f's planDetails(contents of ag, "private@example.invalid", missing value, 3600)), "")
+	end repeat
+	my writeFixture(tmp & "/agy-plan", "100000" & linefeed & "private@example.invalid")
+	my check("fresh cached email rejected", f's agyPlan(tmp, 100001, false), "")
+	do shell script "/usr/bin/perl -e 'print 100000, chr(10), chr(65) x 1000000' > " & quoted form of (tmp & "/agy-plan")
+	my check("oversized cached tier cannot hide quota", f's agyPlan(tmp, 100001, false) is "", true)
+
+	set claudeDir to tmp & "/.claude/projects/test/nested"
+	set codexDir to tmp & "/.codex/sessions/2026/01/01"
+	do shell script "mkdir -p " & quoted form of claudeDir & " " & quoted form of codexDir
+	set logA to claudeDir & "/a.jsonl"
+	set logB to claudeDir & "/b.jsonl"
+	set prefixText to "{\"timestamp\":\"1970-01-01T00:01:40Z\",\"type\":\"assistant\",\"requestId\":\"r\",\"message\":{\"model\":\"claude-haiku-5-5\",\"id\":\""
+	set writes to "\",\"usage\":{\"cache_creation_input_tokens\":100,\"cache_creation\":{\"ephemeral_1h_input_tokens\":40},\"cache_read_input_tokens\":100,\"output_tokens\":10,\"input_tokens\":"
+	set firstLine to prefixText & "a" & writes & "99800}}}" & linefeed
+	set secondLine to prefixText & "b" & writes & "99801}}}" & linefeed
+	my writeFixture(logA, prefixText & "a" & writes & "1}}}" & linefeed & firstLine)
+	my writeFixture(logB, firstLine & text 1 thru -2 of secondLine)
+	my check("budget exhaustion never reports partial total", |calculating| of (f's scanUsage("Claude", tmp, tmp, 100, 101, 0)), true)
+	set scan to f's scanUsage("Claude", tmp, tmp, 100, 101, 5)
+	my check("Claude dedupe, last value, split writes, 100k and partial line", |api_usd| of scan, 0.0100015)
+	do shell script "echo >> " & quoted form of logB
+	set scan to f's scanUsage("Claude", tmp, tmp, 100, 101, 5)
+	my check("Claude completed line over 100k", |api_usd| of scan, 0.0600095)
+	set brokenLine to prefixText & "broken" & writes & "bad}}}" & linefeed
+	do shell script "printf %s " & quoted form of brokenLine & " >> " & quoted form of logA
+	set scan to f's scanUsage("Claude", tmp, tmp, 100, 101, 5)
+	my check("malformed complete assistant marks known sum", {|api_usd| of scan, |lower_bound| of scan}, {0.0600095, true})
+	my check("Claude bound survives cursor reuse", |lower_bound| of (f's scanUsage("Claude", tmp, tmp, 100, 102, 5)), true)
+	my check("Claude bound expires with record", |lower_bound| of (f's scanUsage("Claude", tmp, tmp, 101, 102, 5)), false)
+	my writeFixture(logB, "")
+	my writeFixture(logA, "{\"type\":\"assistant\",\"timestamp\":\"1970-01-01T00:01:40Z\",\"message\":{\"model\":\"other\",\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":0}}}" & linefeed)
+	set scan to f's scanUsage("Claude", tmp, tmp, 100, 101, 5)
+	my check("truncate removes old totals and unknown price sets bound", {|api_usd| of scan, |lower_bound| of scan}, {0, true})
+
+	set rollout to codexDir & "/rollout-a.jsonl"
+	set ctx to "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}" & linefeed
+	set tokenPrefix to "{\"timestamp\":\"1970-01-01T00:01:40Z\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"plan_type\":\"prolite\"},\"info\":{\"last_token_usage\":{\"output_tokens\":10,\"reasoning_output_tokens\":5,\"cached_input_tokens\":1000,\"input_tokens\":"
+	set regular to tokenPrefix & "272000},\"total_token_usage\":{\"total_tokens\":1}}}}" & linefeed
+	set longer to tokenPrefix & "272001},\"total_token_usage\":{\"total_tokens\":2}}}}" & linefeed
+	my writeFixture(rollout, ctx & regular)
+	my writeFixture(codexDir & "/rollout-b.jsonl", ctx & regular)
+	set scan to f's scanUsage("Codex", tmp, tmp, 100, 101, 5)
+	my check("Codex copied event and exact 272k threshold", {|api_usd| of scan, |log_plan| of scan}, {0.5422, "prolite"})
+	do shell script "printf %s " & quoted form of (regular & longer) & " >> " & quoted form of rollout
+	set scan to f's scanUsage("Codex", tmp, tmp, 100, 101, 5)
+	my check("append retains context and previous total, long whole request", |api_usd| of scan, 1.626554)
+	my writeFixture(tmp & "/Codex-tokens-v2", "corrupt")
+	my check("corrupt state rebuilt", |api_usd| of (f's scanUsage("Codex", tmp, tmp, 100, 101, 5)), 1.626554)
+	my check("period excludes earlier usage", |api_usd| of (f's scanUsage("Codex", tmp, tmp, 101, 102, 5)), 0)
+	set corruptPlan to "use Digest::SHA qw(sha256_hex);
+open my $in, '<', $ARGV[0] or die;
+<$in>;
+my $body = do {local $/; <$in>};
+$body =~ s/prolite/private\\@example.invalid/g or die;
+open my $out, '>', $ARGV[0] or die;
+print {$out} sha256_hex($body), chr(10), $body;"
+	do shell script "/usr/bin/perl -e " & quoted form of corruptPlan & " -- " & quoted form of (tmp & "/Codex-tokens-v2")
+	my check("checksummed state cannot supply invalid plan", |log_plan| of (f's scanUsage("Codex", tmp, tmp, 100, 102, 5)), "")
+	set brokenLine to tokenPrefix & "\"bad\"},\"total_token_usage\":{\"total_tokens\":3}}}}" & linefeed
+	do shell script "printf %s " & quoted form of brokenLine & " >> " & quoted form of rollout
+	set scan to f's scanUsage("Codex", tmp, tmp, 100, 102, 5)
+	my check("bad Codex count preserves known sum as bound", {|api_usd| of scan, |lower_bound| of scan}, {1.626554, true})
+	my check("Codex bound survives cursor reuse", |lower_bound| of (f's scanUsage("Codex", tmp, tmp, 100, 103, 5)), true)
+	my check("Codex bound expires with record", |lower_bound| of (f's scanUsage("Codex", tmp, tmp, 101, 103, 5)), false)
+	my writeFixture(rollout, ctx & regular)
+	my check("truncation clears malformed record", |lower_bound| of (f's scanUsage("Codex", tmp, tmp, 100, 103, 5)), false)
+	set partialUsage to "{\"timestamp\":\"1970-01-01T00:01:40Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":1000,\"output_tokens\":10},\"total_token_usage\":{\"total_tokens\":4}}}}" & linefeed
+	my writeFixture(rollout, ctx & regular & partialUsage)
+	set scan to f's scanUsage("Codex", tmp, tmp, 100, 103, 5)
+	my check("missing cached count is not priced as uncached", {|api_usd| of scan, |lower_bound| of scan}, {0.5422, true})
+	set impossibleUsage to "{\"timestamp\":\"1970-01-01T00:01:40Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":10,\"cached_input_tokens\":20,\"output_tokens\":10},\"total_token_usage\":{\"total_tokens\":5}}}}" & linefeed
+	my writeFixture(rollout, ctx & regular & impossibleUsage)
+	set scan to f's scanUsage("Codex", tmp, tmp, 100, 103, 5)
+	my check("cached count above input marks bound", {|api_usd| of scan, |lower_bound| of scan}, {0.5422, true})
+	my writeFixture(rollout, ctx & regular)
+	-- 100k uncached sol input is $0.20. Only the request below 100%, and the one without credits, count.
+	my writeFixture(rollout, ctx & my creditEvent("99.0", "true", 11) & my creditEvent("100.0", "true", 12) & my creditEvent("100.0", "false", 13))
+	my writeFixture(codexDir & "/rollout-b.jsonl", "")
+	set scan to f's scanUsage("Codex", tmp, tmp, 100, 103, 5)
+	my check("credit-billed requests are excluded", {|api_usd| of scan, |lower_bound| of scan}, {0.4, false})
+	my writeFixture(rollout, ctx & regular)
+	my writeFixture(codexDir & "/rollout-b.jsonl", ctx & regular)
+	my check("rewritten log before deletion", |api_usd| of (f's scanUsage("Codex", tmp, tmp, 100, 103, 5)), 0.5422)
+	do shell script "rm " & quoted form of rollout & " " & quoted form of (codexDir & "/rollout-b.jsonl")
+	set scan to f's scanUsage("Codex", tmp, tmp, 100, 103, 5)
+	my check("deleted logs keep counted usage", {|api_usd| of scan, |lower_bound| of scan}, {0.5422, false})
+	my check("deleted log usage expires with period", |api_usd| of (f's scanUsage("Codex", tmp, tmp, 101, 103, 5)), 0)
+	my testAgyCosts(f, tmp, root)
+end testAccounting
+
+on testAgyCosts(f, tmp, root)
+	set dbDir to tmp & "/.gemini/antigravity-cli/conversations"
+	set dbPath to dbDir & "/fixture.db"
+	set generator to "use DBI;
+use POSIX ();
+my $db = DBI->connect(\"dbi:SQLite:dbname=$ARGV[0]\",'','',{RaiseError=>1});
+$db->do('PRAGMA journal_mode=WAL');
+$db->do('CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)');
+$db->do('CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)');
+$db->do('PRAGMA wal_checkpoint(TRUNCATE)');
+sub blob { pack('CC',$_[0]*8+2,length($_[1])).$_[1] }
+my $n=0;
+for my $model ('gemini-4-neon','claude-sonnet-5-5-high','gemini-4-neon-d') {
+    my $u=pack('C*',16,10,24,5,40,2,72,3,80,2);
+    my $ts=pack('C*',8,100+ ++$n);
+    my $call=blob(4,$u).pack('CCC',154,1,length($model)).$model;
+    $call.=pack('CCC',138,1,length($u)+2).blob(2,$u);
+    $db->do('INSERT INTO steps(metadata) VALUES(?)',undef,blob(7,$ts).blob(9,$u));
+    $db->do('INSERT INTO gen_metadata(data) VALUES(?)',undef,blob(1,$call));
+}
+# Simulate an uncheckpointed writer without leaving a running test process.
+POSIX::_exit(0);"
+	do shell script "mkdir -p " & quoted form of dbDir & " && /usr/bin/perl -e " & quoted form of generator & " -- " & quoted form of dbPath
+	set hashCmd to "cd " & quoted form of dbDir & " && test -s fixture.db-wal && /usr/bin/shasum -a 256 *"
+	set beforeHash to do shell script hashCmd
+	set scan to f's scanUsage("Agy", tmp, tmp, 101, 102, 5)
+	my check("WAL calls, mirrored protobuf, thinking, effort suffix and timestamps", {|api_usd| of scan, |lower_bound| of scan}, {0.0001755, false})
+	set scan to f's scanUsage("Agy", tmp, tmp, 101, 103, 5)
+	my check("Neon-d unpriced", |lower_bound| of scan, true)
+	my check("read-only including WAL and SHM", do shell script hashCmd, beforeHash)
+
+	set fakeBin to tmp & "/probe"
+	do shell script "mkdir " & quoted form of fakeBin
+	set oldPrefix to f's PATH_PREFIX
+	set f's PATH_PREFIX to "PATH=" & quoted form of (fakeBin & ":/bin:/usr/bin") & " "
+	my writeFixture(fakeBin & "/agy", "#!/usr/bin/perl
+use JSON::PP;
+my $cmd = decode_json($ARGV[1])->{statusLine}{command};
+my $tier = $ENV{INTERRUPT} ? 'private@example.invalid' : 'Google AI Pro';
+open my $pipe, '|-', '/bin/sh', '-c', $cmd or die;
+print {$pipe} encode_json({email=>'private@example.invalid',plan_tier=>$tier});
+close $pipe or die;
+open my $s, '<', '../status' or die;
+my $filtered = do {local $/; <$s>};
+die unless $filtered eq ($ENV{INTERRUPT} ? '' : $tier);
+exit unless $ENV{INTERRUPT};
+$SIG{HUP}=$SIG{TERM}='IGNORE';
+open my $fh,'>', '../../ready' or die;
+print {$fh} join(' ',$$,getppid,$ENV{SUPERVISOR},$ENV{OWNER});
+close $fh;
+sleep 20;")
+	do shell script "chmod +x " & quoted form of (fakeBin & "/agy")
+	my check("probe extracts plan only", f's agyPlan(tmp, 100000, true), "Google AI Pro")
+	set interruptTest to "use POSIX qw(WNOHANG);
+my ($test,$dir,$target,$signal)=@ARGV;
+chdir $dir or die;
+unlink 'ready';
+my $owner=fork(); die unless defined $owner;
+if (!$owner) {
+    open STDOUT,'>','/dev/null';
+    open STDERR,'>','/dev/null';
+    exec '/usr/bin/osascript',$test,$dir,'probe-interrupt';
+    die;
+}
+for (1..100) {last if -s 'ready'; select undef,undef,undef,.05}
+open my $fh,'<','ready' or die 'probe did not start';
+my ($agy,$expect,$supervisor,$reported)=split ' ',<$fh>;
+die 'unexpected probe tree' unless $reported == $owner && $supervisor > 1 && $expect > 1 && $agy > 1;
+kill $signal, ($target eq 'owner' ? $owner : $target eq 'expect' ? $expect : $supervisor) or die;
+my $done;
+for (1..100) {
+    $done ||= waitpid($owner,WNOHANG)==$owner;
+    if ($done && !kill(0,$agy) && !kill(0,$expect) && !kill(0,$supervisor) && !glob('agy.????????')) {
+        print 'clean'; exit;
+    }
+    select undef,undef,undef,.05;
+}
+print 'leftover: ',join(' ',grep {kill 0,$_} ($owner,$supervisor,$expect,$agy)), ' ',scalar glob('agy.????????');"
+	repeat with targetName in {"owner", "supervisor", "expect"}
+		repeat with signalName in {"TERM", "KILL"}
+			set cmd to "/usr/bin/perl -e " & quoted form of interruptTest & " -- " & quoted form of (root & "/tests/test_fetch.applescript") & " " & quoted form of tmp & " " & targetName & " " & signalName
+			my check("probe cleanup " & targetName & " " & signalName, do shell script cmd, "clean")
+		end repeat
+	end repeat
+	do shell script "cd " & quoted form of tmp & " && mkdir -p agy.Ab123456/empty && touch agy.Ab123456/status agy.Ab123456/keep"
+	f's clearOldProbes(tmp)
+	my check("old status removed without unrelated files", do shell script "cd " & quoted form of tmp & " && test ! -e agy.Ab123456/status && test -f agy.Ab123456/keep && echo ok", "ok")
+	my writeFixture(fakeBin & "/agy", "#!/bin/sh
+exit 1")
+	my check("probe failure keeps plan", f's agyPlan(tmp, 190000, true), "Google AI Pro")
+	set saved to f's readFile(tmp & "/agy-plan")
+	my check("plan cache contains only timestamp and tier", paragraphs of saved, {"190000", "Google AI Pro"})
+	f's agyPlan(tmp, 191000, true)
+	my check("probe backs off", f's readFile(tmp & "/agy-plan"), saved)
+	my check("probe removed raw files", do shell script "find " & quoted form of tmp & " -name status", "")
+	set f's PATH_PREFIX to oldPrefix
+end testAgyCosts
 
 on testCollectorProcesses(f, root)
 	set tmpDir to do shell script "mktemp -d"
@@ -415,6 +638,18 @@ on testClaudeFiles(f, tempHome, binDir)
 	end repeat
 	my writeFixture(snapshotFile, "{\"captured_at\":100,\"rate_limits\":{}}")
 	my check("valid empty snapshot", |error| of item 1 of (f's claudeRows(snapshotFile, 100)), "no_data")
+	-- five_hour disappears from the snapshot once its window has reset
+	set weeklyOnly to {f's makeRow("Claude", "7d", 37, 9000, 1001, 1100), f's makeRow("Codex", "7d", 5, 9000, 1001, 1100)}
+	set oldCache to snapshotFile & ".old-cache"
+	my writeFixture(oldCache, "{\"updated\":900,\"rows\":[{\"agent\":\"Claude\",\"label\":\"5h\",\"used\":40,\"reset\":1000,\"age\":10,\"error\":\"\"}]}")
+	set kept to f's keepClaudeSession(weeklyOnly, oldCache, 1100)
+	my check("reset 5h window stays listed", {count of kept, |label| of item 1 of kept, |remaining| of item 1 of kept, |reset_expired| of item 1 of kept}, {3, "5h", 100, true})
+	set kept to f's keepClaudeSession(weeklyOnly, oldCache, 950)
+	my check("running 5h window keeps its last value and age", {|remaining| of item 1 of kept, |reset_expired| of item 1 of kept, |age| of item 1 of kept}, {60, false, 60})
+	my check("fresh 5h row wins", count of (f's keepClaudeSession({f's makeRow("Claude", "5h", 1, 2000, 1001, 1100)} & weeklyOnly, oldCache, 1100)), 3)
+	my writeFixture(oldCache, "{\"updated\":900,\"rows\":[]}")
+	my check("no earlier 5h row adds nothing", count of (f's keepClaudeSession(weeklyOnly, oldCache, 1100)), 2)
+	do shell script "rm " & quoted form of oldCache
 	my writeFixture(snapshotFile, "{\"captured_at\":100,\"rate_limits\":{\"five_hour\":null,\"seven_day\":{\"used_percentage\":37}}}")
 	set rows to f's claudeRows(snapshotFile, 100)
 	my check("malformed window retains weekly sibling", {|error_detail| of item 1 of rows, |remaining| of item 2 of rows}, {"invalid_usage", 63})

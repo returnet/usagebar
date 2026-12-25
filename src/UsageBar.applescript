@@ -20,6 +20,7 @@ property cacheReadFailed : false
 property CACHE_BYTE_LIMIT : 1048576
 property MAX_EPOCH : 253402300799 -- end of year 9999
 property ageLabels : {}
+property nextMultipleReset : 0
 property resetLabels : {}
 property footerItem : missing value
 property tickSeconds : 10
@@ -43,6 +44,8 @@ property LANGUAGE_CHOICES : {"auto", "en", "ko"}
 property curDark : false -- appearance resolved once per menu build
 property W : 320
 property padX : 14
+property SECTION_GAP : 10 -- space between agent panels
+property SECTION_PAD : 4
 property styleOverride : missing value -- preview/tests only: overrides the iconStyle pref
 property agentOverride : missing value -- preview/tests only: overrides the iconAgent pref
 property colorOverride : missing value -- preview/tests only: true/false overrides the iconColor pref
@@ -106,6 +109,9 @@ property localizedStrings : {¬
 	|invalid_usage|:{"Couldn’t read usage", "사용량을 읽을 수 없음"}, ¬
 	|invalid_reset|:{"Couldn’t read reset time", "리셋 시간을 읽을 수 없음"}, ¬
 	|invalid_window|:{"Couldn’t read usage window", "사용량 기간을 읽을 수 없음"}} & {¬
+	|cost_legend|:{"Weekly · API estimate / plan cost (max of used, pace)", "주간 · API 추정액 / 구독료 (사용률과 페이스 중 큰 쪽)"}, ¬
+	|cost_tip|:{"Weekly API price estimate / subscription cost. The cost is one week of the plan times the quota used or the time elapsed, whichever is larger, so running below pace lowers x. x is the API estimate divided by that cost. ≥ marks a lower bound. Without a valid weekly reset, amounts cover the last 7 days.", "주간 API 요금 추정액 / 구독료입니다. 구독료는 1주 요금에 쿼터 사용률과 시간 경과율 중 큰 값을 곱합니다. 페이스보다 덜 쓰면 x가 낮아집니다. x는 API 추정액이 구독료의 몇 배인지 나타냅니다. ≥는 최솟값입니다. 유효한 주간 리셋 시각이 없으면 최근 7일을 계산합니다."}, ¬
+	|calculating|:{"Calculating…", "계산 중…"}, ¬
 	|no_supported_cli|:{"No supported CLI installed", "설치된 지원 CLI가 없습니다"}, ¬
 	|cache_read_failed|:{"Couldn’t read usage cache", "사용량 캐시를 읽을 수 없음"}, ¬
 	|cache_stale|:{"Usage cache is stale", "사용량 캐시가 오래됨"}, ¬
@@ -379,9 +385,12 @@ on validatedCache(parsed)
 	my validateNumber(cacheEpoch, 0, MAX_EPOCH)
 	if cacheEpoch is 0 then error "Invalid cache update time"
 	set normalized to {}
+	set planShape to current application's NSPredicate's predicateWithFormat:"SELF MATCHES %@" argumentArray:{"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}"}
 	repeat with entry in (|rows| of decoded)
 		if class of (contents of entry) is not record then error "Invalid cache row"
 		set r to (contents of entry) & {|pace|:-1, |reset|:0, |reset_expired|:false, |age|:-1, |error|:"", |error_detail|:"", |absent|:false}
+		set tier to |plan| of (r & {|plan|:""})
+		if class of tier is not text or not ((planShape's evaluateWithObject:tier) as boolean) then set r to {|plan|:""} & r
 		repeat with fieldValue in {|group| of r, |agent| of r, |key| of r, |sub| of r, |label| of r, |state| of r, |error| of r, |error_detail| of r}
 			if class of (contents of fieldValue) is not text then error "Invalid cache row text"
 		end repeat
@@ -596,12 +605,17 @@ on toneFor(nm, dk)
 	else if nm is "critT" then
 		if dk then return my rgb({255, 105, 97}, 1)
 		return my rgb({196, 40, 28}, 1)
+	else if nm is "multipleGreen" then
+		if dk then return my rgb({82, 232, 134}, 1)
+		return my rgb({0, 123, 53}, 1)
+	else if nm is "secondary" then
+		return current application's NSColor's secondaryLabelColor()
 	else if nm is "track" then
 		if dk then return my rgb({255, 255, 255}, 0.17)
 		return my rgb({0, 0, 0}, 0.11)
-	else if nm is "divider" then
-		if dk then return my rgb({255, 255, 255}, 0.1)
-		return my rgb({0, 0, 0}, 0.08)
+	else if nm is "panel" then
+		if dk then return my rgb({255, 255, 255}, 0.07)
+		return my rgb({0, 0, 0}, 0.05)
 	else if nm is "tick" then
 		if dk then return my rgb({255, 255, 255}, 0.9)
 		return my rgb({0, 0, 0}, 0.86)
@@ -634,6 +648,13 @@ on mkLabel(parent, txt, sz, wt, col, x, y, w, h, align, tabular)
 	parent's addSubview:f
 	return f
 end mkLabel
+
+-- Fields of different font sizes share a line only if their baselines match.
+on alignBaseline(fieldView, x, baselineY)
+	set newY to baselineY - (my rectH(fieldView's frame())) + ((fieldView's firstBaselineOffsetFromTop()) as real)
+	fieldView's setFrameOrigin:{x, newY}
+	return newY
+end alignBaseline
 
 on mkRect(parent, col, x, y, w, h, radius)
 	set b to current application's NSBox's alloc()'s initWithFrame:{{x, y}, {w, h}}
@@ -693,6 +714,24 @@ on addViewItem(v)
 	mi's setView:v
 	theMenu's addItem:mi
 end addViewItem
+
+-- Stack one agent's rows on a faint rounded panel, as a single menu item.
+on addSection(rowViews)
+	if rowViews is {} then return
+	set stackH to 0
+	repeat with rowView in rowViews
+		set stackH to stackH + (my rectH(rowView's frame()))
+	end repeat
+	set v to my mkView(stackH + 2 * SECTION_PAD + SECTION_GAP)
+	my mkRect(v, my tone("panel"), 5, SECTION_GAP / 2, W - 10, stackH + 2 * SECTION_PAD, 8)
+	set y to SECTION_GAP / 2 + SECTION_PAD + stackH
+	repeat with rowView in rowViews
+		set y to y - (my rectH(rowView's frame()))
+		rowView's setFrameOrigin:{0, y}
+		v's addSubview:rowView
+	end repeat
+	my addViewItem(v)
+end addSection
 
 -- ---------------------------------------------------------------- status title
 
@@ -1172,8 +1211,215 @@ on pollWhileOpen:aTimer
 	if menuOpen then my serviceRefresh()
 end pollWhileOpen:
 
+on groupedNumber(amount, places)
+	set fmt to current application's NSNumberFormatter's new()
+	fmt's setLocale:(current application's NSLocale's localeWithLocaleIdentifier:"en_US")
+	fmt's setNumberStyle:(current application's NSNumberFormatterDecimalStyle)
+	fmt's setUsesGroupingSeparator:true
+	fmt's setMinimumFractionDigits:places
+	fmt's setMaximumFractionDigits:places
+	return (fmt's stringFromNumber:amount) as text
+end groupedNumber
+
+on usdText(amount)
+	if not my numberInRange(amount, 0, 1.0E+12) then return "–"
+	return "$" & my groupedNumber(amount, 2)
+end usdText
+
+on costParts(r)
+	try
+		if |calculating| of r is true then return {"", "", my tr("calculating")}
+		set apiText to my usdText(|api_usd| of r)
+		if |lower_bound| of r is true and apiText is not "–" then set apiText to "≥" & apiText
+		return {apiText, "/", my usdText(|subscription_usd| of r)}
+	end try
+	return {"", "", ""} -- legacy quota-only cache
+end costParts
+
+-- The header may be attached to a 5h row. Only the weekly row governs the multiple.
+on multipleReset(agentName)
+	set nowE to my nowEpoch()
+	repeat with r in usageRows
+		if |agent| of r is agentName and |label| of r is "7d" and |state| of r is not "error" and (agentName is not "Agy" or |group| of r is "agy Gemini") then
+			set resetE to |reset| of r
+			if resetE > nowE and resetE > updatedEpoch and resetE ≤ updatedEpoch + 604800 and not (|reset_expired| of r) and |remaining| of r ≥ 0 and |remaining| of r < 98 then return resetE
+		end if
+	end repeat
+	return 0
+end multipleReset
+
+on multipleDisplay(r)
+	set omitted to {"", ""}
+	try
+		if |calculating| of r then return omitted
+		set apiUSD to |api_usd| of r
+		set subUSD to |subscription_usd| of r
+		if not my numberInRange(apiUSD, 0, 1.0E+12) or not my numberInRange(subUSD, 0, 1.0E+12) or subUSD ≤ 0 then return omitted
+		-- Decimal division avoids losing a tenth at exact boundaries such as 2.3.
+		set numerator to current application's NSDecimalNumber's decimalNumberWithString:((current application's NSNumber's numberWithDouble:apiUSD)'s stringValue())
+		set denominator to current application's NSDecimalNumber's decimalNumberWithString:((current application's NSNumber's numberWithDouble:subUSD)'s stringValue())
+		set truncateTenths to current application's NSDecimalNumberHandler's decimalNumberHandlerWithRoundingMode:(current application's NSRoundDown) scale:1 raiseOnExactness:false raiseOnOverflow:false raiseOnUnderflow:false raiseOnDivideByZero:false
+		set quotient to numerator's decimalNumberByDividingBy:denominator withBehavior:truncateTenths
+		set multipleText to "x" & my groupedNumber(quotient, 1)
+		set tintKey to "multipleGreen"
+		if apiUSD < subUSD then set tintKey to "critT"
+		if |lower_bound| of r then
+			set multipleText to "≥" & multipleText
+			if apiUSD < subUSD then set tintKey to "secondary"
+		end if
+		return {multipleText, tintKey}
+	end try
+	return omitted
+end multipleDisplay
+
+-- Measure the same padded NSTextField frames that mkLabel renders.
+on fieldWidth(probe, txt, labelFont)
+	if txt is "" then return 0
+	probe's setStringValue:txt
+	probe's setFont:labelFont
+	probe's sizeToFit()
+	return my rectW(probe's frame())
+end fieldWidth
+
+on columnWidths(headers, probe, fontSize)
+	set regularFont to current application's NSFont's monospacedDigitSystemFontOfSize:fontSize weight:(current application's NSFontWeightMedium)
+	set ratioFont to current application's NSFont's monospacedDigitSystemFontOfSize:fontSize weight:(current application's NSFontWeightSemibold)
+	set widths to {0, 0, 0, 0}
+	set pendingW to 0
+	repeat with hdr in headers
+		set parts to |figures| of hdr
+		if item 2 of parts is "" then
+			-- Calculating spans the dollar columns and ends at the subscription edge.
+			set textW to my fieldWidth(probe, item 3 of parts, regularFont)
+			if textW > pendingW then set pendingW to textW
+		else
+			repeat with i from 1 to 4
+				set labelFont to regularFont
+				if i is 4 then set labelFont to ratioFont
+				set textW to my fieldWidth(probe, item i of parts, labelFont)
+				if textW > item i of widths then set item i of widths to textW
+			end repeat
+		end if
+	end repeat
+	set {apiW, slashW, subW, ratioW} to widths
+	set dollarW to apiW + slashW + subW
+	if pendingW > dollarW then set dollarW to pendingW
+	return {widths, dollarW + ratioW}
+end columnWidths
+
+-- Format each visible header once. Pick a single size and line for the whole menu.
+on headerLayout()
+	set probe to current application's NSTextField's labelWithString:""
+	-- Match the centred badge field's AppKit padding when measuring it.
+	set badgeProbe to current application's NSTextField's labelWithString:""
+	badgeProbe's setAlignment:(current application's NSTextAlignmentCenter)
+	badgeProbe's setLineBreakMode:(current application's NSLineBreakByTruncatingTail)
+	badgeProbe's setMaximumNumberOfLines:1
+	set nameFont to current application's NSFont's systemFontOfSize:13 weight:(current application's NSFontWeightSemibold)
+	set planFont to current application's NSFont's systemFontOfSize:11 weight:(current application's NSFontWeightMedium)
+	set headers to {}
+	set lastAgent to ""
+	set availableW to W - 2 * padX
+	repeat with r in usageRows
+		set ag to |agent| of r
+		if ag is not lastAgent then
+			set lastAgent to ag
+			set {apiText, slashText, subText} to my costParts(contents of r)
+			set ratioText to ""
+			set tintKey to ""
+			if slashText is not "" then
+				set expiresAt to my multipleReset(ag)
+				if expiresAt > 0 then
+					set {ratioText, tintKey} to my multipleDisplay(contents of r)
+					if ratioText is not "" and (nextMultipleReset is 0 or expiresAt < nextMultipleReset) then set nextMultipleReset to expiresAt
+				end if
+			end if
+			set planName to |plan| of ((contents of r) & {|plan|:""})
+			set nameW to my fieldWidth(probe, ag, nameFont)
+			set badgeW to 0
+			if planName is not "" then set badgeW to (my fieldWidth(badgeProbe, planName, planFont)) + 6
+			set room to W - padX - (padX + 18 + nameW + badgeW) - 6
+			if room < availableW then set availableW to room
+			set end of headers to {|nameWidth|:nameW, |badgeWidth|:badgeW, |plan|:planName, |figures|:{apiText, slashText, subText, ratioText}, |ratioTone|:tintKey}
+		end if
+	end repeat
+	set secondLine to missing value
+	repeat with sz in {12, 11, 10.5, 10, 9, 8}
+		set fontSize to contents of sz
+		set {widths, blockW} to my columnWidths(headers, probe, fontSize)
+		if blockW is 0 or (fontSize ≥ 10 and blockW ≤ availableW) then return {headers, widths, fontSize, blockW, 0}
+		if secondLine is missing value and blockW ≤ W - 2 * padX then set secondLine to {headers, widths, fontSize, blockW, 18}
+		if fontSize ≤ 10 and secondLine is not missing value then return secondLine
+	end repeat
+	return {headers, widths, fontSize, blockW, 18}
+end headerLayout
+
+on agentHeader(r, hdr, widths, fontSize, blockW, extraH)
+	set parts to |figures| of hdr
+	set hasCosts to item 3 of parts is not ""
+	set separateAge to hasCosts or (|badgeWidth| of hdr) > 0
+	set ageH to 0
+	if separateAge and my ageText(r) is not "" then set ageH to 15
+	set nameY to ageH + extraH
+	set v to my mkView(26 + nameY)
+	set innerW to W - padX * 2
+	set lab to current application's NSColor's labelColor()
+	set sec to current application's NSColor's secondaryLabelColor()
+	set alignR to current application's NSTextAlignmentRight
+	set wMed to current application's NSFontWeightMedium
+	set wSemi to current application's NSFontWeightSemibold
+	my mkRect(v, my tone(|key| of r), padX, nameY + 9, 8, 8, 4)
+	set nameField to my mkLabel(v, |agent| of r, 13, wSemi, lab, padX + 14, nameY + 4, |nameWidth| of hdr, 17, current application's NSTextAlignmentLeft, false)
+	set baselineY to nameY + 21 - ((nameField's firstBaselineOffsetFromTop()) as real)
+	set badgeX to padX + 18 + (|nameWidth| of hdr)
+	set badgeW to |badgeWidth| of hdr
+	if badgeW > 0 then
+		if badgeW > W - padX - badgeX then set badgeW to W - padX - badgeX
+		set badge to my mkRect(v, current application's NSColor's clearColor(), badgeX, nameY + 4, badgeW, 17, 4)
+		badge's setBorderColor:sec
+		badge's setBorderWidth:0.8
+		set planField to my mkLabel(v, |plan| of hdr, 11, wMed, lab, badgeX + 3, nameY + 6, badgeW - 6, 14, current application's NSTextAlignmentCenter, false)
+		planField's setLineBreakMode:(current application's NSLineBreakByTruncatingTail)
+		planField's setMaximumNumberOfLines:1
+		set planY to my alignBaseline(planField, badgeX + 3, baselineY)
+		badge's setFrameOrigin:{badgeX, planY - 2}
+		planField's setToolTip:(|plan| of hdr)
+	end if
+	set ageY to 5
+	if separateAge then set ageY to 0
+	if hasCosts then
+		set tipText to item 3 of parts
+		if item 2 of parts is not "" then set tipText to item 1 of parts & " / " & tipText
+		if item 4 of parts is not "" then set tipText to tipText & " " & item 4 of parts
+		set tipText to tipText & linefeed & my tr("cost_tip")
+		set edgeX to W - padX
+		repeat with i from 4 to 1 by -1
+			set colW to item i of widths
+			if item i of parts is not "" then
+				set wt to wMed
+				set col to lab
+				if i is 4 then
+					set wt to wSemi
+					set col to my tone(|ratioTone| of hdr)
+				else if item 2 of parts is "" then
+					set colW to blockW - (item 4 of widths)
+				end if
+				set fieldView to my mkLabel(v, item i of parts, fontSize, wt, col, edgeX - colW, ageH + 5, colW, 16, alignR, true)
+				my alignBaseline(fieldView, edgeX - colW, baselineY - extraH)
+				fieldView's setToolTip:tipText
+			end if
+			set edgeX to edgeX - colW
+		end repeat
+	end if
+	set tf to my mkLabel(v, "", 11, current application's NSFontWeightRegular, sec, padX + 80, ageY, innerW - 80, 14, alignR, true)
+	if separateAge and ageH is 0 then tf's setHidden:true
+	set end of ageLabels to {tf, r, separateAge, ageH > 0}
+	return v
+end agentHeader
+
 on buildMenu()
 	set curDark to my isDark()
+	set nextMultipleReset to 0
 	theMenu's removeAllItems()
 	set ageLabels to {}
 	set resetLabels to {}
@@ -1238,29 +1484,24 @@ on buildMenu()
 		-- per-agent rows
 		set lastAgent to ""
 		set lastSub to ""
-		set groupGap to 12 -- extra space above every agent after the first
+		set {headers, widths, fontSize, blockW, extraH} to my headerLayout()
+		set showCosts to blockW > 0
+		set headerIndex to 0
+		set sectionRows to {}
 		repeat with r in usageRows
 			set ag to (|agent| of r) as text
 			set sb to (|sub| of r) as text
 			if ag is not lastAgent then
-				if lastAgent is "" then
-					set v to my mkView(26)
-				else
-					set v to my mkView(26 + groupGap)
-					my mkRect(v, my tone("divider"), padX, 26 + groupGap / 2, innerW, 0.5, 0)
-				end if
-				my mkRect(v, my tone(|key| of r), padX, 9, 8, 8, 4)
-				my mkLabel(v, ag, 13, wSemi, lab, padX + 14, 4, 150, 17, alignL, false)
-				set tf to my mkLabel(v, "", 11, wReg, sec, W - padX - 150, 5, 150, 14, alignR, true)
-				set end of ageLabels to {tf, contents of r}
-				my addViewItem(v)
+				my addSection(sectionRows)
+				set headerIndex to headerIndex + 1
+				set sectionRows to {my agentHeader(contents of r, item headerIndex of headers, widths, fontSize, blockW, extraH)}
 				set lastAgent to ag
 				set lastSub to ""
 			end if
 			if sb is not "" and sb is not lastSub then
 				set v to my mkView(20)
 				my mkLabel(v, sb, 11, wMed, sec, padX, 2, innerW, 14, alignL, false)
-				my addViewItem(v)
+				set end of sectionRows to v
 				set lastSub to sb
 			end if
 			if (|state| of r) is "error" then
@@ -1269,7 +1510,7 @@ on buildMenu()
 				set lbl to my windowText(|label| of r)
 				if lbl is not "" then set errorLabel to lbl & " · " & errorLabel
 				my mkLabel(v, "▲ " & errorLabel, 12, wReg, my tone("warnT"), padX, 4, innerW, 16, alignL, false)
-				my addViewItem(v)
+				set end of sectionRows to v
 			else
 				set stv to |state| of r
 				set v to my mkView(38)
@@ -1280,14 +1521,18 @@ on buildMenu()
 				set tf to my mkLabel(v, "", 11, wReg, sec, cx + 80, 18, cw - 80, 14, alignR, true)
 				set end of resetLabels to {tf, contents of r}
 				my mkBar(v, cx, 8, cw, 6, |remaining| of r, |pace| of r, |key| of r, stv)
-				my addViewItem(v)
+				set end of sectionRows to v
 			end if
 		end repeat
+		my addSection(sectionRows)
 
 		-- legend
-		set v to my mkView(24)
-		my mkRect(v, my tone("tick"), padX, 7, 2, 10, 1)
-		my mkLabel(v, my tr("pace_legend"), 11, wReg, sec, padX + 8, 4, innerW - 8, 14, alignL, false)
+		set legendH to 0
+		if showCosts then set legendH to 16
+		set v to my mkView(24 + legendH)
+		my mkRect(v, my tone("tick"), padX, 7 + legendH, 2, 10, 1)
+		my mkLabel(v, my tr("pace_legend"), 11, wReg, sec, padX + 8, 4 + legendH, innerW - 8, 14, alignL, false)
+		if showCosts then my mkLabel(v, my tr("cost_legend"), 11, wReg, sec, padX, 4, innerW, 14, alignL, false)
 		my addViewItem(v)
 	end if
 
@@ -1309,14 +1554,16 @@ on buildMenu()
 end buildMenu
 
 on updateMenuTiming()
+	if nextMultipleReset > 0 and my nowEpoch() ≥ nextMultipleReset then return my buildMenu()
 	repeat with pair in resetLabels
 		set {tf, r} to contents of pair
 		set resetLabel to my resetText(r)
 		if (tf's stringValue() as text) is not resetLabel then tf's setStringValue:resetLabel
 	end repeat
 	repeat with pair in ageLabels
-		set {tf, r} to contents of pair
+		set {tf, r, separateAge, reservedAge} to contents of pair
 		set ageLabel to my ageText(r)
+		if separateAge and reservedAge is not (ageLabel is not "") then return my buildMenu()
 		if ageLabel is not "" then set ageLabel to "◷ " & ageLabel
 		if (tf's stringValue() as text) is not ageLabel then tf's setStringValue:ageLabel
 	end repeat

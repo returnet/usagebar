@@ -17,8 +17,15 @@ on run argv
 	set ownerToken to my takeLock(cdir)
 	if ownerToken is missing value then return "busy"
 	try
+		my clearOldProbes(cdir)
 		set nowE to my nowEpoch()
 		set rowList to my collectRows(nowE)
+		try
+			set rowList to my keepClaudeSession(rowList, cdir & "/usage.json", nowE)
+		end try
+		try
+			set rowList to my addCosts(rowList, nowE, cdir, current application's NSHomeDirectory() as text)
+		end try
 		return my publishRows(cdir, ownerToken, rowList, nowE)
 	on error errMsg number errNum
 		my releaseLock(cdir, ownerToken)
@@ -44,6 +51,29 @@ on collectRows(nowE)
 	end try
 	return claudeList & codexList & agyList
 end collectRows
+
+-- Claude Code omits five_hour once that window resets, until its next response.
+-- Carry the last published 5h row so it reads as reset instead of vanishing.
+on keepClaudeSession(rowList, cachePath, nowE)
+	if rowList is {} then return rowList
+	set firstRow to item 1 of rowList
+	if |agent| of firstRow is not "Claude" or |label| of firstRow is not "7d" or |error| of firstRow is not "" then return rowList
+	set previousCache to my parseJSON(my readFile(cachePath))
+	repeat with entry in my dictValue(previousCache, "rows")
+		set oldRow to contents of entry
+		if my dictValue(oldRow, "agent") is "Claude" and my dictValue(oldRow, "label") is "5h" and my dictValue(oldRow, "error") is "" then
+			set resetE to my dictValue(oldRow, "reset")
+			if not my isNumber(resetE) or resetE ≤ 0 then return rowList
+			set captured to missing value
+			set snapshotAge to my dictValue(oldRow, "age")
+			if my isNumber(snapshotAge) and snapshotAge ≥ 0 then set captured to (my dictValue(previousCache, "updated")) - snapshotAge
+			set keptRow to my makeRow("Claude", "5h", my dictValue(oldRow, "used"), resetE, captured, nowE)
+			if |error| of keptRow is not "" then return rowList
+			return {keptRow} & rowList
+		end if
+	end repeat
+	return rowList
+end keepClaudeSession
 
 -- ---------------------------------------------------------------- basics
 
@@ -152,13 +182,17 @@ end isNumber
 
 -- Check the open descriptor before reading, including if the path was replaced.
 on readFile(p)
+	return my readLimitedFile(p, 1048576)
+end readFile
+
+on readLimitedFile(p, byteLimit)
 	set reader to "use strict;
 use Fcntl qw(O_RDONLY O_NONBLOCK);
 use Errno qw(ENOENT);
 use Encode qw(decode FB_CROAK LEAVE_SRC);
 alarm 5;
 sysopen(my $fh, $ARGV[0], O_RDONLY | O_NONBLOCK) or exit($! == ENOENT ? 66 : 74);
-my $limit = 1048576;
+my $limit = $ARGV[1];
 -f $fh && -s $fh <= $limit or exit 65;
 my $bytes = '';
 while (length($bytes) <= $limit) {
@@ -171,12 +205,12 @@ length($bytes) <= $limit or exit 65;
 decode('UTF-8', $bytes, FB_CROAK | LEAVE_SRC);
 print $bytes;"
 	try
-		return do shell script "/usr/bin/perl -e " & quoted form of reader & " -- " & quoted form of p without altering line endings
+		return do shell script "/usr/bin/perl -e " & quoted form of reader & " -- " & quoted form of p & " " & byteLimit without altering line endings
 	on error errMsg number errNum
 		if errNum = 66 then return missing value
 		error errMsg number errNum
 	end try
-end readFile
+end readLimitedFile
 
 on isoToEpoch(s)
 	if class of s is not text then return missing value
@@ -473,7 +507,14 @@ on codexWindowRows(lims, usedKey, minsKey, resetKey, captured, nowE)
 			end if
 		end if
 	end repeat
-	return my sortByWindow(rowList)
+	set rowList to my sortByWindow(rowList)
+	if rowList is not {} then
+		set planName to my dictValue(lims, "planType")
+		if planName is missing value then set planName to my dictValue(lims, "plan_type")
+		set planName to my validPlan(planName)
+		if planName is not "" then set item 1 of rowList to {|plan|:planName} & (item 1 of rowList)
+	end if
+	return rowList
 end codexWindowRows
 
 on codexRowsFromLimits(lims, nowE)
@@ -647,6 +688,605 @@ on agyRows(nowE)
 	if rowList is {} then return {my errorRow("agy", "unparsed", "")}
 	return rowList
 end agyRows
+
+-- ---------------------------------------------------------------- optional header accounting
+
+-- {start epoch, seconds of the week to charge}. The charge is the quota used or the
+-- time elapsed, whichever is larger, so running below pace lowers the multiple.
+on accountingPeriod(rowList, agentName, nowE)
+	repeat with r in rowList
+		if |agent| of r is agentName and |label| of r is "7d" and |state| of r is not "error" and (agentName is not "Agy" or |group| of r is "agy Gemini") then
+			set resetE to |reset| of r
+			if resetE > nowE and resetE ≤ nowE + 604800 then
+				set startE to resetE - 604800
+				set charged to nowE - startE
+				if (|used| of r) * 6048 > charged then set charged to (|used| of r) * 6048
+				return {startE, charged}
+			end if
+		end if
+	end repeat
+	return {nowE - 604800, 604800}
+end accountingPeriod
+
+on validPlan(planName)
+	if class of planName is not text then return ""
+	set allowed to current application's NSPredicate's predicateWithFormat:"SELF MATCHES %@" argumentArray:{"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}"}
+	if (allowed's evaluateWithObject:planName) as boolean then return planName
+	return ""
+end validPlan
+
+on claudePlan()
+	-- Filter inside the pipe. Never return the account, email or org to AppleScript.
+	set filterPlan to "use JSON::PP;
+my $r = decode_json(do { local $/; <STDIN> });
+my ($sub, $tier) = map { lc($_ // '') } @$r{qw(subscriptionType planTier)};
+my $name = $sub || $tier;
+for ($tier, $sub) {
+    if (/^(?:default[_ -])?(?:claude[_ -])?max[_ -]?(5|20)x$/ || ($sub eq 'max' && /^(5|20)x$/)) {
+        $name = 'max ' . $1 . 'x';
+        last;
+    }
+}
+print $name if $name =~ /^[a-z0-9_ .-]{1,100}$/;"
+	try
+		return my runWithDeadline("set -o pipefail; " & PATH_PREFIX & "claude auth status --json | /usr/bin/perl -e " & quoted form of filterPlan, 4)
+	end try
+	return ""
+end claudePlan
+
+-- Run under the fetch lock. Only remove the previous probe's known files.
+on clearOldProbes(cdir)
+	set cleanup to "alarm 2;
+chdir $ARGV[0] or exit;
+opendir my $dir, '.' or exit;
+while (my $d = readdir $dir) {
+    next unless $d =~ /\\Aagy\\.[A-Za-z0-9]{8}\\z/ && !-l $d && -d $d && -O _;
+    next unless -d \"$d/empty\" && !-l \"$d/empty\";
+    unlink \"$d/status\" if -f \"$d/status\" && !-l \"$d/status\";
+    rmdir \"$d/empty\";
+    rmdir $d;
+}"
+	try
+		do shell script "/usr/bin/perl -e " & quoted form of cleanup & " -- " & quoted form of cdir
+	end try
+end clearOldProbes
+
+-- Filter stdin before writing anything. Never send input to the private PTY.
+on probeAgy(cdir)
+	set filterPlan to "my $s = eval { decode_json(do {local $/; <STDIN>})->{plan_tier} };
+exit unless defined $s && !ref($s) && encode_json([$s]) =~ /\\A\\[\"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,99}\"\\]\\z/;
+umask 0077;
+open my $out, '>', '../status' or die;
+print {$out} $s;"
+	set statusCommand to "/usr/bin/perl -MJSON::PP -e " & quoted form of filterPlan
+	set probe to "log_user 0
+proc stopProbe {} {
+    global child spawn_id guard env
+    if {[info exists child]} {
+        catch {exec /bin/kill -KILL $child}
+        catch {close}
+        catch {wait}
+        unset child
+    }
+    if {[info exists guard]} {
+        catch {puts $guard done; close $guard}
+    }
+    catch {file delete -force -- $env(WORK)}
+}
+trap {stopProbe; exit 1} {SIGTERM SIGHUP SIGINT}
+set plan {}
+set failed [catch {
+    set child [spawn -noecho agy --settings $env(OPTIONS)]
+    # A private pipe closes on unexpected Expect death, including SIGKILL.
+    set guard [open |[list /usr/bin/perl -e {
+        use POSIX qw(setpgid);
+        setpgid(0,0);
+        my ($pid,$work) = @ARGV;
+        exit if defined <STDIN>;
+        kill 'KILL', $pid;
+        unlink \"$work/status\";
+        rmdir \"$work/empty\";
+        rmdir $work;
+    } -- $child $env(WORK)] w]
+    set until [expr {[clock seconds]+13}]
+    while {[clock seconds] < $until} {
+        if {[catch {exec /bin/kill -0 $env(OWNER) $env(SUPERVISOR)}]} { break }
+        set ended 0
+        expect -timeout 1 {
+            eof { set ended 1 }
+            timeout {}
+        }
+        set fh [open ../status r]
+        set plan [read $fh 101]
+        close $fh
+        if {$ended || $plan ne {}} { break }
+    }
+}]
+stopProbe
+if {!$failed} { puts $plan }"
+	set wrapper to "set -e
+umask 077
+export OWNER=\"$3\" SUPERVISOR=\"$PPID\" WORK=\"$1\"
+mkdir \"$WORK/empty\"
+cd \"$WORK/empty\"
+: > ../status
+export OPTIONS=$(/usr/bin/perl -MCwd -MJSON::PP -e '
+print encode_json({statusLine=>{type=>\"command\", command=>$ARGV[0], enabled=>JSON::PP::true},trustedWorkspaces=>[Cwd::getcwd()]})' -- \"$4\")
+exec /usr/bin/expect -N -n -c \"$2\""
+	set ownerPID to (current application's NSProcessInfo's processInfo()'s processIdentifier()) as integer
+	set workPath to do shell script "/usr/bin/mktemp -d " & quoted form of (cdir & "/agy.XXXXXXXX")
+	set planName to ""
+	try
+		set cmd to "export " & PATH_PREFIX & "; exec /bin/bash -c " & quoted form of wrapper & " sh " & quoted form of workPath & " " & quoted form of probe & " " & ownerPID & " " & quoted form of statusCommand
+		set planName to my runWithDeadline(cmd, 15)
+	end try
+	current application's NSFileManager's defaultManager()'s removeItemAtPath:workPath |error|:(missing value)
+	return my validPlan(planName)
+end probeAgy
+
+on agyPlan(cdir, nowE, allowProbe)
+	set p to cdir & "/agy-plan"
+	set planName to ""
+	try
+		set cached to paragraphs of (my readLimitedFile(p, 160))
+		if (count of cached) is 2 then
+			set planName to my validPlan(item 2 of cached)
+			if planName is "" and item 2 of cached is not "" then error "invalid tier"
+		else if (count of cached) > 2 then
+			error "invalid tier record"
+		end if
+		set ageSecs to nowE - ((current application's NSString's stringWithString:(item 1 of cached))'s doubleValue() as real)
+		if ageSecs ≥ 0 and ageSecs < 86400 then return planName
+	end try
+	if not allowProbe then return planName
+	try
+		set nextPlan to my probeAgy(cdir)
+		if nextPlan is not "" then set planName to nextPlan
+	end try
+	try
+		do shell script "umask 077; printf '%s\\n%s' " & my epochString(nowE) & " " & quoted form of planName & " > " & quoted form of (p & ".next") & " && mv -f " & quoted form of (p & ".next") & " " & quoted form of p
+	end try
+	return planName
+end agyPlan
+
+on planDetails(agentName, planName, priceOverride, chargedTime)
+	set planName to my validPlan(planName)
+	set monthly to -1
+	if agentName is "Claude" then
+		if planName is "pro" then set monthly to 20
+		if planName is "max 5x" then set monthly to 100
+		if planName is "max 20x" then set monthly to 200
+	else if agentName is "Codex" then
+		if planName is "plus" then set monthly to 20
+		if planName is "prolite" then set monthly to 100
+		if planName is "pro" then set monthly to 200
+	else if agentName is "Agy" then
+		if planName starts with "Google " and (count of planName) > 7 then set planName to text 8 thru -1 of planName
+		if planName is "AI Plus" then set monthly to 4.99
+		if planName is "AI Pro" then set monthly to 19.99
+		if planName is "AI Ultra 5x" then set monthly to 99.99
+		if planName is "AI Ultra 20x" then set monthly to 199.99
+	end if
+	if my isNumber(priceOverride) and priceOverride ≥ 0 then set monthly to priceOverride
+	set subUSD to -1
+	if monthly ≥ 0 then set subUSD to monthly * chargedTime / (365.25 / 12 * 86400)
+	if agentName is "Codex" and planName is "prolite" then
+		set planName to "Pro 100"
+	else if planName is in {"plus", "pro", "max", "max 5x", "max 20x"} then
+		set planName to ((current application's NSString's stringWithString:planName)'s capitalizedString()) as text
+	end if
+	return {|plan|:planName, |subscription_usd|:subUSD}
+end planDetails
+
+on addCosts(rowList, nowE, cdir, homePath)
+	set prefs to missing value
+	try
+		set prefs to current application's NSUserDefaults's standardUserDefaults()'s persistentDomainForName:"local.usagebar.UsageBar"
+	end try
+	set seenAgents to {}
+	repeat with i from 1 to count of rowList
+		set r to item i of rowList
+		set ag to |agent| of r
+		if ag is not in seenAgents and not (|absent| of r) then
+			set end of seenAgents to ag
+			try
+				set {startE, charged} to my accountingPeriod(rowList, ag, nowE)
+				set planName to my validPlan(|plan| of (r & {|plan|:""}))
+				set priceOverride to missing value
+				if prefs is not missing value then
+					set priceValue to prefs's objectForKey:((my lowerText(ag)) & "MonthlyUSD")
+					if priceValue is not missing value then set priceOverride to item 1 of ((current application's NSArray's arrayWithObject:priceValue) as list)
+				end if
+				set costs to {|api_usd|:-1, |lower_bound|:false, |calculating|:false}
+				-- Leave headroom for publication before the UI's 60-second slow indicator.
+				if ag is "Agy" then set planName to my agyPlan(cdir, nowE, (my nowEpoch()) - nowE < 29)
+				if (my nowEpoch()) - nowE < 40 then
+					if ag is "Claude" then set planName to my claudePlan()
+					try
+						set scan to my scanUsage(ag, homePath, cdir, startE, nowE, 8)
+						if ag is "Codex" and planName is "" then set planName to my validPlan(|log_plan| of scan)
+						set costs to {|api_usd|:|api_usd| of scan, |lower_bound|:|lower_bound| of scan, |calculating|:|calculating| of scan}
+					end try
+				else
+					set |calculating| of costs to true
+				end if
+				set details to my planDetails(ag, planName, priceOverride, charged)
+				set item i of rowList to details & costs & {|period_start|:startE} & r
+			end try
+		end if
+	end repeat
+	return rowList
+end addCosts
+
+on epochString(epochValue)
+	return (current application's NSNumber's numberWithDouble:epochValue)'s stringValue() as text
+end epochString
+
+on scanUsage(agentName, homePath, cdir, startE, nowE, budgetSecs)
+	set scanner to "use strict;
+use File::Find;
+use Fcntl qw(O_RDONLY O_NONBLOCK O_NOFOLLOW);
+use Digest::SHA qw(sha256_hex);
+use JSON::PP qw(decode_json encode_json);
+use Time::Local qw(timegm);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+my ($agent, $home, $state, $start, $now, $budget) = @ARGV;
+alarm 14;
+umask 0077;
+my $deadline = clock_gettime(CLOCK_MONOTONIC) + $budget;
+my $claude = $agent eq 'Claude';
+my $agy = $agent eq 'Agy';
+my $root = $home . ($agy ? '/.gemini/antigravity-cli/conversations' : $claude ? '/.claude/projects' : '/.codex/sessions');
+my $since = int($now - 604800);
+$since = int($start) if $start < $since;
+
+# Standard USD per million, in the order input, write 5m, write 1h, read, output.
+# Models with a long-prompt rate add the token threshold and the same five prices.
+my %prices = (
+    'claude-opus-5-6' => [4,5,8,.20,20], 'claude-opus-5-5' => [4,5,8,.20,20],
+    'claude-sonnet-5-6' => [2,2.5,4,.10,10], 'claude-sonnet-5-5' => [2,2.5,4,.10,10],
+    'claude-fable-5-2' => [8,10,16,.20,40],
+    'claude-haiku-5-5' => [.10,.125,.20,.01,.50, 100000, .50,.625,1,.05,2.50],
+    'gpt-6.3-astra' => [8,0,0,.40,40, 272000, 16,0,0,.80,60],
+    'gpt-6.2-astra' => [8,0,0,.40,40, 272000, 16,0,0,.80,60],
+    'gpt-6.2-sol' => [2,0,0,.10,10, 272000, 4,0,0,.20,15],
+    'gpt-6.1-terra' => [1,0,0,.05,5, 272000, 2,0,0,.10,7.5],
+    'gemini-4-neon' => [3,0,0,.15,15], 'gemini-4-carbon' => [4,0,0,.20,20],
+    'gemini-4-hydrogen' => [1.5,0,0,.075,7.5], 'gemini-helium' => [1.5,0,0,.075,7.5],
+    'gemini-4-helium' => [1.5,0,0,.075,7.5],
+    'gpt-6-luna' => [.10,0,0,.01,.50, 272000, .20,0,0,.02,.75]
+);
+sub epoch {
+    my ($s) = @_;
+    return unless $s =~ /^(\\d{4})-(\\d\\d)-(\\d\\d)T(\\d\\d):(\\d\\d):(\\d\\d)(\\.\\d+)?(Z|([+-])(\\d\\d):?(\\d\\d))$/;
+    my $offset = $8 eq 'Z' ? 0 : ($9 eq '-' ? -1 : 1) * ($10*3600 + $11*60);
+    my $fraction = $7 // 0;
+    return eval { timegm($6,$5,$4,$3,$2-1,$1) + $fraction - $offset };
+}
+sub counts {
+    return map { defined && /^\\d+$/ ? 0+$_ : 0 } @_;
+}
+my $canonical = JSON::PP->new->utf8->canonical;
+sub mark_incomplete {
+    my ($f,$t) = @_;
+    # With no event time, the last possible occurrence is the earlier of
+    # first observation and the end of the file's modification second.
+    $t //= $f->{mtime}+1 < $now ? $f->{mtime}+1 : $now;
+    $f->{incomplete}{$t} = 1 if $t >= $since;
+    return;
+}
+sub valid_counts {
+    my ($u,@keys) = @_;
+    return 0 unless ref($u) eq 'HASH';
+    return !grep { !defined($u->{$_}) || ref($u->{$_}) || $u->{$_} !~ /\\A[0-9]+\\z/ } @keys;
+}
+my @usage_keys = $claude ? qw(input_tokens cache_creation_input_tokens cache_read_input_tokens output_tokens)
+    : qw(input_tokens cached_input_tokens output_tokens);
+my $plan_shape = qr/\\A[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\\z/;
+sub record_line {
+    my ($f, $line) = @_;
+    # Avoid decoding tool output, images and unrelated conversation records.
+    if ($claude) {
+        return unless $line =~ /\"type\"\\s*:\\s*\"assistant\"/ && index($line, '\"usage\"') >= 0;
+    } else {
+        return unless $line =~ /\"type\"\\s*:\\s*\"(?:turn_context|token_count)\"/;
+    }
+    my $event = eval { decode_json($line) };
+    unless (ref($event) eq 'HASH') {
+        my ($stamp) = $line =~ /\"timestamp\"\\s*:\\s*\"([^\"]+)\"/;
+        $f->{model} = '?' if !$claude && $line =~ /\"type\"\\s*:\\s*\"turn_context\"/;
+        return mark_incomplete($f, epoch($stamp));
+    }
+    my $t = epoch($event->{timestamp});
+    my ($id, $model, @tokens);
+    if ($claude) {
+        return unless $event->{type} eq 'assistant';
+        my $m = $event->{message};
+        return mark_incomplete($f,$t) unless ref($m) eq 'HASH';
+        $model = $m->{model};
+        return if $model eq '<synthetic>';
+        return mark_incomplete($f,$t) unless defined $t;
+        return if $t < $since;
+        my $u = $m->{usage};
+        return mark_incomplete($f,$t) unless valid_counts($u,@usage_keys);
+        my $creation = $u->{cache_creation};
+        if (defined $creation && (ref($creation) ne 'HASH' || (exists $creation->{ephemeral_1h_input_tokens} && !valid_counts($creation,'ephemeral_1h_input_tokens')))) {
+            mark_incomplete($f,$t);
+        }
+        $id = defined $m->{id} || defined $event->{requestId}
+            ? sha256_hex(encode_json([$m->{id},$event->{requestId}])) : sha256_hex($line);
+        my ($in,$write,$read,$out) = counts(@$u{@usage_keys});
+        my ($hour) = counts(ref($u->{cache_creation}) eq 'HASH' ? $u->{cache_creation}{ephemeral_1h_input_tokens} : 0);
+        $hour = $write if $hour > $write;
+        @tokens = ($in,$write-$hour,$hour,$read,$out);
+    } else {
+        my $p = $event->{payload};
+        return unless ref($p) eq 'HASH';
+        if ($event->{type} eq 'turn_context') {
+            $f->{model} = exists $prices{$p->{model}} ? $p->{model} : '?';
+            return;
+        }
+        return unless $p->{type} eq 'token_count';
+        if (defined $t && ref($p->{rate_limits}) eq 'HASH' && $p->{rate_limits}{plan_type} =~ $plan_shape && $t >= $f->{plan_time}) {
+            @$f{qw(plan_time plan)} = ($t, $p->{rate_limits}{plan_type});
+        }
+        my $info = $p->{info};
+        return unless defined $info; # quota-only updates
+        return mark_incomplete($f,$t) unless defined $t && ref($info) eq 'HASH' && valid_counts($info->{last_token_usage},@usage_keys);
+        my $total = $info->{total_token_usage};
+        my $digest = defined $total ? sha256_hex($canonical->encode([$total])) : '';
+        return if $digest && $digest eq $f->{previous};
+        $f->{previous} = $digest;
+        return if $t < $since;
+        # At 100% of a window, further requests are billed to purchased credits.
+        my $limits = $p->{rate_limits};
+        if (ref($limits) eq 'HASH' && ref($limits->{credits}) eq 'HASH' && ($limits->{credits}{has_credits} || $limits->{credits}{unlimited})) {
+            return if grep { ref($_) eq 'HASH' && defined $_->{used_percent} && $_->{used_percent} >= 100 } @$limits{qw(primary secondary)};
+        }
+        my $u = $info->{last_token_usage};
+        $id = sha256_hex($canonical->encode([$t,$digest,$u]));
+        $model = $f->{model};
+        my ($in,$read,$out) = counts(@$u{@usage_keys});
+        return mark_incomplete($f,$t) if $read > $in;
+        @tokens = ($in-$read,0,0,$read,$out);
+    }
+    $model = '?' unless exists $prices{$model};
+    push @{$f->{events}}, join(' ', $t, $id, $model, @tokens);
+}
+
+# Decode only selected protobuf envelopes. Unknown wire types fail closed.
+sub varint {
+    my ($s,$pos) = @_;
+    my $n = 0;
+    for (my $shift=0; $shift<70; $shift+=7) {
+        die if $$pos >= length $$s;
+        my $b = ord substr($$s,$$pos,1);
+        ++$$pos;
+        $n |= ($b & 127) << $shift;
+        return $n if $b < 128;
+    }
+    die;
+}
+sub fields {
+    my ($s, @keep) = @_;
+    my %want = map { $_=>1 } @keep;
+    my ($pos,%h) = (0);
+    while ($pos < length $s) {
+        my $tag = varint(\\$s,\\$pos);
+        my ($id,$wire) = ($tag>>3,$tag&7);
+        die unless $id;
+        if (!$wire) {
+            my $n = varint(\\$s,\\$pos);
+            $h{$id} = $n if $want{$id};
+        } else {
+            my $len = $wire==2 ? varint(\\$s,\\$pos) : $wire==1 ? 8 : $wire==5 ? 4 : die;
+            die if $len > length($s)-$pos;
+            $h{$id} = substr($s,$pos,$len) if $want{$id};
+            $pos += $len;
+        }
+    }
+    return \\%h;
+}
+sub scan_db {
+    my ($path,$f) = @_;
+    require DBI;
+    my $uri = $path;
+    $uri =~ s/([^A-Za-z0-9_.\\/-])/sprintf('%%%02X',ord $1)/ge;
+    # READONLY | URI. With a WAL, SQLite reads a transaction snapshot using
+    # the writer's shared index. The OS sandbox also denies sidecar writes.
+    my $options = -s \"$path-wal\" ? 'mode=ro' : 'mode=ro&immutable=1';
+    my $db = DBI->connect(\"dbi:SQLite:dbname=file:$uri?$options\",'','',
+        {sqlite_open_flags=>65, RaiseError=>1, PrintError=>0, AutoCommit=>0, sqlite_use_immediate_transaction=>0});
+    $db->sqlite_busy_timeout(100);
+    my %timestamps;
+    my $steps = $db->prepare('SELECT metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx');
+    $steps->execute;
+    while (my ($raw) = $steps->fetchrow_array) {
+        my $step = fields($raw,1,7,9);
+        next unless $step->{9};
+        my $stamp = fields($step->{7} // $step->{1},1,2);
+        next unless $stamp->{1};
+        push @{$timestamps{$step->{9}}}, $stamp->{1}+($stamp->{2}//0)/1e9;
+    }
+    my $calls = $db->prepare('SELECT idx,data FROM gen_metadata ORDER BY idx');
+    $calls->execute;
+    while (my ($idx,$raw) = $calls->fetchrow_array) {
+        my $call = fields(fields($raw,1)->{1},4,19);
+        # 1.17.2 duplicates 1.4. Output already includes thinking.
+        my $u = fields($call->{4},2,3,4,5);
+        my ($in,$out,$unknown,$read) = counts(@$u{2,3,4,5});
+        next unless $in+$out+$unknown+$read;
+        my $t = shift @{$timestamps{$call->{4}}};
+        if (!$t) { $f->{model} = '?'; next }
+        next if $t < $since;
+        my $model = $call->{19} // '';
+        $model =~ s/-(low|medium|high|xhigh)$// if $model =~ /^claude-/;
+        $model = '?' unless exists $prices{$model};
+        my $id = sha256_hex($path,':',$idx);
+        push @{$f->{events}}, join(' ', $t,$id,$model,$in,0,0,$read,$out);
+        push @{$f->{events}}, join(' ', $t,$id.'u','?',0,0,0,0,0) if $unknown;
+    }
+    $db->rollback;
+    $db->disconnect;
+}
+
+# A checksummed snapshot of file cursors and token counts. Never persist raw lines.
+my @fields = qw(device inode size mtime offset anchor model previous plan_time plan incomplete);
+sub restore {
+    sysopen(my $fh, $state, O_RDONLY | O_NONBLOCK | O_NOFOLLOW) or return ();
+    return () unless -f $fh;
+    my $check = <$fh>;
+    my $body = do { local $/; <$fh> };
+    return () unless $check eq sha256_hex($body).\"\\n\";
+    my ($coverage, @rows) = split /\\n/, $body;
+    return () if $coverage > $since;
+    my (%saved, $f);
+    for (@rows) {
+        if (/^F\\t/) {
+            my (undef,$path,@values) = split /\\t/, $_, -1;
+            return () unless @values == @fields; # Rebuild cursors predating incomplete markers.
+            $f = $saved{$path} = {events=>[]};
+            @$f{@fields} = @values;
+            unless ($agent eq 'Codex' && $f->{plan} =~ $plan_shape) {
+                @$f{qw(plan_time plan)} = (0,'');
+            }
+            my @bad = split /,/, $f->{incomplete};
+            $f->{incomplete} = {map { $_=>1 } grep { $_ >= $since } @bad};
+        } elsif ($_ >= $since) {
+            push @{$f->{events}}, $_;
+        }
+    }
+    return %saved;
+}
+sub anchor {
+    my ($fh,$offset) = @_;
+    my $len = $offset < 4096 ? $offset : 4096;
+    my $sample = '';
+    for my $at (0, $offset-$len) {
+        seek($fh,$at,0) or die;
+        read($fh,my $chunk,$len) == $len or die;
+        $sample .= $chunk;
+    }
+    return sha256_hex($sample);
+}
+
+my %files = restore();
+my (%paths, $incomplete, $lower);
+if (-d $root) {
+    local $SIG{__WARN__} = sub { $lower = 1 };
+    find({no_chdir=>1, wanted=>sub {
+        if ($agy) {
+            return unless m{^\\Q$root\\E/[^/]+\\.db\\z} && !-l $_ && -f _;
+            return if (stat _)[9] < $since && ((stat \"$_-wal\")[9] // 0) < $since;
+            $paths{unpack('H*', $_)} = $_;
+            return;
+        }
+        return unless /\\.jsonl\\z/ && ($claude || m{^\\Q$root\\E/[^/]+/[^/]+/[^/]+/rollout-[^/]*\\.jsonl\\z});
+        return if -l $_ || !-f _ || (stat _)[9] < $since;
+        $paths{unpack('H*', $_)} = $_;
+    }}, $root);
+}
+# Usage already counted stays counted if its log is deleted. restore() has
+# dropped expired events, so such entries disappear once nothing is left.
+for my $key (keys %files) {
+    my $f = $files{$key};
+    delete $files{$key} unless exists $paths{$key} || @{$f->{events}} || %{$f->{incomplete}};
+}
+for my $key (sort keys %paths) {
+    if (clock_gettime(CLOCK_MONOTONIC) >= $deadline) { $incomplete = 1; last }
+    my $fh;
+    unless (sysopen($fh, $paths{$key}, O_RDONLY | O_NONBLOCK | O_NOFOLLOW) && -f $fh) {
+        delete $files{$key};
+        $lower = 1;
+        next;
+    }
+    my ($dev,$ino,$size,$mtime) = (stat $fh)[0,1,7,9];
+    my $f = $files{$key};
+    if ($agy) {
+        my $path = $paths{$key};
+        my $signature = sha256_hex(join(':', (Time::HiRes::stat($fh))[0,1,7,9,10]));
+        next if $f && $f->{anchor} eq $signature && !-s \"$path-wal\";
+        $f = {anchor=>(-s \"$path-wal\" ? '' : $signature), events=>[]};
+        if (eval { scan_db($path,$f); 1 }) {
+            $files{$key} = $f;
+        } else {
+            delete $files{$key};
+            $lower = 1;
+        }
+        next;
+    }
+    if (!$f || $dev != $f->{device} || $ino != $f->{inode} || $size < $f->{size}
+        || ($size == $f->{size} && $mtime != $f->{mtime})
+        || anchor($fh,$f->{offset}) ne $f->{anchor}) {
+        $f = $files{$key} = {offset=>0, model=>'?', previous=>'', plan_time=>0, plan=>'', events=>[]};
+    } elsif ($f->{offset} == $size) {
+        $f->{mtime} = $mtime;
+        next; # Fully read, and the anchor above still matches.
+    }
+    @$f{qw(device inode size mtime)} = ($dev,$ino,$size,$mtime);
+    seek($fh,$f->{offset},0) or die;
+    while ($f->{offset} < $size && defined(my $line = <$fh>)) {
+        last unless $line =~ /\\n\\z/;
+        record_line($f,$line);
+        $f->{offset} += length $line;
+        if (clock_gettime(CLOCK_MONOTONIC) >= $deadline) { $incomplete = 1; last }
+    }
+    $f->{anchor} = anchor($fh,$f->{offset});
+    last if $incomplete;
+}
+
+my $body = \"$since\\n\";
+my ($plan,$latest,%unique) = ('',0);
+for my $key (sort keys %files) {
+    my $f = $files{$key};
+    my @bad = keys %{$f->{incomplete} // {}};
+    $lower = 1 if grep { $_ >= $start && $_ <= $now } @bad;
+    $f->{incomplete} = join(',',sort @bad);
+    $body .= join(\"\\t\",'F',$key,@$f{@fields}).\"\\n\";
+    $lower = 1 if $agy && $f->{model} eq '?';
+    if ($f->{plan_time} > $latest) { ($plan,$latest) = @$f{qw(plan plan_time)} }
+    for (@{$f->{events}}) {
+        $body .= \"$_\\n\";
+        next if $incomplete;
+        my ($t,$id,$model,@n) = split;
+        next if $t < $start || $t > $now;
+        # Prefer the latest Claude update across files, last line on a tie.
+        next if exists $unique{$id} && $unique{$id}[0] > $t;
+        $unique{$id} = [$t,$model,@n];
+    }
+}
+my $tmp = \"$state.next\";
+unlink $tmp;
+open my $out, '>', $tmp or die;
+print {$out} sha256_hex($body), \"\\n\", $body or die;
+close $out or die;
+rename $tmp,$state or die;
+
+my $sum = 0;
+for my $event (values %unique) {
+    my (undef,$model,@n) = @$event;
+    my $p = $prices{$model};
+    unless ($p) { $lower = 1; next }
+    my $prompt = $n[0]+$n[1]+$n[2]+$n[3];
+    my $base = @$p > 5 && $prompt > $p->[5] ? 6 : 0;
+    $sum += $n[$_] * $p->[$base+$_] for 0..4;
+}
+print encode_json({api_usd=>($incomplete ? -1 : $sum/1e6), log_plan=>$plan,
+    lower_bound=>($lower ? JSON::PP::true : JSON::PP::false),
+    calculating=>($incomplete ? JSON::PP::true : JSON::PP::false)});"
+	set stateDir to cdir
+	-- pwd -P preserves the physical /private/var path required by sandbox-exec.
+	if agentName is "Agy" then set stateDir to do shell script "cd " & quoted form of cdir & " && pwd -P"
+	set statePath to stateDir & "/" & agentName & "-tokens-v1"
+	if agentName is "Codex" then set statePath to stateDir & "/Codex-tokens-v2" -- v2 leaves out credit-billed requests
+	set cmd to "/usr/bin/perl -e " & quoted form of scanner & " -- " & quoted form of agentName & " " & quoted form of homePath & " " & quoted form of statePath & " " & my epochString(startE) & " " & my epochString(nowE) & " " & (budgetSecs as integer)
+	if agentName is "Agy" then
+		set profile to "(version 1)(allow default)(deny file-write*)(allow file-write* (literal (param \"STATE\")) (literal (param \"NEXT\")))"
+		set cmd to "/usr/bin/sandbox-exec -D " & quoted form of ("STATE=" & statePath) & " -D " & quoted form of ("NEXT=" & statePath & ".next") & " -p " & quoted form of profile & " " & cmd
+	end if
+	set scanText to do shell script cmd
+	return my parseJSON(scanText)
+end scanUsage
 
 -- ---------------------------------------------------------------- output
 

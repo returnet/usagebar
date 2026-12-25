@@ -101,6 +101,31 @@ The top summary shows the lowest remaining percentage overall or for the selecte
 
 UsageBar checks for a background refresh at launch and every 10 seconds, or every second while the menu is open. The refresh interval is 300 seconds from the last fetch attempt. Opening the menu requests a fetch after a 60-second cooldown. Manual refresh bypasses the cooldown. Requests made while a refresh is running share that refresh. Background refresh pauses while the display is asleep, the screen saver is active, the screen is locked, or the session is inactive.
 
+### Plan and cost
+
+**Claude [Pro] $138.21 / $3.10 x44.5** means the recorded tokens would cost about $138.21 at standard API rates and $3.10 of the subscription is charged against them. That charge is one week of the plan times the weekly quota used or the time elapsed (pace), whichever is larger. Below pace, idle time counts as cost and lowers the multiple. At or above pace, the multiple shows the value of the quota actually used. Both amounts run from the start of the current weekly quota window through the last refresh. Agy combines both model groups using Gemini's weekly reset. If the weekly row is missing or the reset is unknown or expired, the amounts cover the last seven days and the multiple is hidden. Hover over the amounts for an explanation or a shortened badge for its full name.
+
+The multiple divides the unrounded API estimate by the unrounded subscription cost and truncates to one decimal. Only the multiple changes colour. Below 1 it is red (0.96 displays as **x0.9**). At or above 1 it is green. A lower bound below 1 stays neutral because the actual value could be higher. The multiple is hidden while weekly quota remaining is at least 98% before rounding, during calculation, or when either amount is unknown or the subscription cost is zero.
+
+These are estimates from local activity. They exclude other devices, taxes and discounts. Codex requests billed to credits after a quota reaches 100% are left out of the API estimate. **≥** marks a lower bound when a price or some data is unavailable. **–** means unknown, including Max or Ultra without a multiplier. **Calculating…** means the scan will resume on refresh.
+
+UsageBar prorates the monthly USD price over an average month (365.25 / 12 days).
+
+| Agent | Default monthly prices |
+| --- | --- |
+| Claude | Pro $20 · Max 5x $100 · Max 20x $200 |
+| Codex | Plus $20 · Pro 100 (`prolite`) $100 · Pro (`pro`) $200 |
+| Agy | Google AI Plus $4.99 · Pro $19.99 · Ultra 5x $99.99 · Ultra 20x $199.99 |
+
+Override any monthly price and refresh. Delete the corresponding key to restore automatic pricing.
+
+```sh
+defaults write local.usagebar.UsageBar claudeMonthlyUSD -float 20
+defaults write local.usagebar.UsageBar codexMonthlyUSD -float 100
+defaults write local.usagebar.UsageBar agyMonthlyUSD -float 19.99
+defaults delete local.usagebar.UsageBar agyMonthlyUSD
+```
+
 ## Data sources
 
 ### Claude
@@ -155,7 +180,9 @@ Merge this setting into `~/.claude/settings.json`. If you already have a status 
 
 UsageBar makes no direct network requests. The CLIs manage their own authentication and network activity. UsageBar requires neither Accessibility nor Screen Recording permission.
 
-The collector reads the Claude snapshot and, for Codex fallback, the local rollout logs. It writes the normalized quota cache `~/Library/Caches/UsageBar/usage.json` and uses `fetch.lock` and `fetch.lock.guard` in the same directory to coordinate refreshes. The app stores icon and language preferences in the `local.usagebar.UsageBar` defaults domain. The optional Claude status line example writes its snapshot separately.
+The collector reads the Claude snapshot and estimates usage from local Claude project logs, Codex rollout logs and read-only Agy conversation databases. It gets plan names from `claude auth status --json`, Codex rate limits and Agy's status line. At most once a day, it starts Agy in a private empty folder without sending any keys. The status line command filters account information in memory and writes only the validated plan name to a temporary file. UsageBar never opens credential files or the keychain.
+
+`~/Library/Caches/UsageBar/` holds quota and cost data in `usage.json`, the last Agy plan and check time, scan progress and refresh locks. The scan cache includes local paths, timestamps, identifiers, hashes, offsets and token counts. It excludes conversation text and account details. Preferences use the `local.usagebar.UsageBar` defaults domain. The optional Claude status line writes its snapshot separately.
 
 ## Troubleshooting
 
