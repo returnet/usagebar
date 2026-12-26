@@ -4,12 +4,14 @@
 
 UsageBar는 Claude, Codex, Agy의 사용 한도가 얼마나 남았는지 백분율로 보여 주는 macOS 메뉴 막대 앱입니다. AppleScript와 AppleScriptObjC로 작성했으며 macOS 기본 도구를 사용합니다.
 
+UsageBar는 비공식 프로젝트이며 Anthropic, OpenAI, Google과 제휴하거나 이들의 보증을 받지 않았습니다.
+
 ![다크 모드의 영어 UsageBar 메뉴](docs/images/menu-dark-en.png)
 ![라이트 모드의 한국어 UsageBar 메뉴](docs/images/menu-light-ko.png)
 
 ## 요구 사항
 
-- AppKit의 유효 외관 및 Dark Aqua API를 기준으로 최소 macOS 10.14 Mojave가 필요합니다. 이 버전은 API를 기준으로 산정했으며, 각 CLI와 앱에는 더 최신 macOS가 필요할 수 있습니다.
+- macOS. Apple Silicon의 macOS 26.2에서 개발하고 시험했습니다. 사용하는 API는 macOS 10.14 Mojave부터 있지만 이전 버전과 Intel Mac에서는 시험하지 않았으며, 각 CLI와 앱에는 더 최신 macOS가 필요할 수 있습니다.
 - 모니터링할 에이전트마다 CLI(`claude`, `codex`, `agy`)나 데스크톱 앱(Claude, ChatGPT, Antigravity) 중 하나를 설치하고 로그인하면 됩니다. UsageBar는 `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`으로 시작하는 자체 PATH에서 CLI를 찾습니다. CLI가 없는 에이전트만 `/Applications`와 `~/Applications`에서 앱을 찾습니다. 둘 다 없으면 사용량 목록과 막대에서 숨겨지고 **표시할 에이전트** 체크 항목이 비활성화됩니다.
 
 ## 빌드, 설치, 실행
@@ -19,9 +21,12 @@ UsageBar에는 Xcode 프로젝트나 패키지 관리자가 없습니다. 소스
 ### 1. 빌드
 
 ```sh
-cd path/to/usagebar
+git clone https://github.com/returnet/usagebar.git
+cd usagebar
 osascript build.applescript
 ```
+
+[Releases](https://github.com/returnet/usagebar/releases) 페이지에서 소스 ZIP을 받아 그 폴더에서 마지막 명령만 실행해도 됩니다. Apple 개발자 계정은 필요 없습니다. 다른 사람에게는 빌드한 앱 대신 소스를 전달하세요. 공증받지 않은 앱을 내려받으면 macOS가 차단할 수 있습니다.
 
 | 소스 | 결과물 |
 | --- | --- |
@@ -191,11 +196,11 @@ CLI가 없는 에이전트는 데스크톱 앱에서 읽습니다. 둘을 함께
 ### Codex와 Agy
 
 - **Codex**는 `codex app-server`에 `account/rateLimits/read`를 요청합니다. 실시간 조회에서 쓸 수 있는 응답이나 기간 행을 얻지 못하면, 가장 최근에 수정된 `~/.codex/sessions/*/*/*/rollout-*.jsonl` 로그 다섯 개의 끝부분에서 기록 시각과 한도 값을 읽을 수 있는 완전한 `token_count` 행 중 가장 최근 것을 사용합니다.
-- **Agy**는 `agy usage`(없는 버전에서는 `agy -p /usage`)를 실행합니다. 탭으로 구분된 출력에서 **Gemini**와 **Claude / GPT**의 5시간 및 주간 잔량 백분율과, 제공되는 경우 리셋 시간을 읽습니다. 잔량을 해석할 수 없으면 해당 기간에만 사용량 오류를 표시합니다. 리셋 시간만 읽지 못하면 잔량은 그대로 표시합니다.
+- **Agy**는 `agy usage`(없는 버전에서는 `agy -p /usage`)를 실행합니다. 탭으로 구분된 출력에서 **Gemini**와 **Claude / GPT**의 5시간 및 주간 잔량 백분율과, 제공되는 경우 리셋 시간을 읽습니다. 잔량을 해석할 수 없으면 해당 기간에만 사용량 오류를 표시합니다. 주간 한도를 다 쓰면 Agy가 5시간 한도를 `disabled`로 알리는데, 이때는 0%와 오류를 함께 표시합니다. 리셋 시간만 읽지 못하면 잔량은 그대로 표시합니다.
 
 ## 개인정보 및 권한
 
-UsageBar는 직접 네트워크 요청을 보내지 않습니다. 인증과 네트워크 통신은 실행한 CLI와 앱 구성 요소가 처리합니다. 임시 Antigravity 서버와는 이 Mac 안에서만, 실행할 때마다 새로 만든 임의 토큰으로 통신합니다. UsageBar에는 손쉬운 사용이나 화면 기록 권한이 필요하지 않습니다.
+UsageBar는 직접 네트워크 요청을 보내지 않습니다. 인증과 네트워크 통신은 실행한 CLI와 앱 구성 요소가 처리합니다. 임시 Antigravity 서버와는 이 Mac 안에서만, 실행할 때마다 새로 만든 임의 토큰으로 통신합니다. UsageBar에는 손쉬운 사용이나 화면 기록 권한이 필요하지 않습니다. Agy CLI는 데스크탑, 문서, 다운로드, iCloud Drive와 다른 클라우드 폴더에 접근하지 못하게 막고 실행합니다. Agy가 스킬을 찾는 위치가 이런 폴더로 연결되어 있으면 macOS가 UsageBar의 접근을 허용할지 묻기 때문입니다.
 
 수집기는 Claude 스냅샷이나 앱의 사용량 기록을 읽고, 로컬 Claude 프로젝트 로그와 Codex 롤아웃 로그, 읽기 전용으로 연 Agy 대화 DB에서 사용량을 계산합니다. 요금제는 `claude auth status --json`, Codex 한도 정보, Agy 상태 표시줄에서 가져옵니다. Agy는 하루에 한 번까지 전용 빈 폴더에서 실행하며 키 입력을 보내지 않습니다. 상태 표시줄 명령이 메모리에서 계정 정보를 걸러 내고 검증된 요금제 이름만 임시 파일에 씁니다. UsageBar는 인증 파일이나 키체인을 직접 열지 않습니다.
 
@@ -220,3 +225,7 @@ UsageBar는 직접 네트워크 요청을 보내지 않습니다. 인증과 네�
 | **설치된 지원 CLI나 앱이 없습니다** | 수집기가 지원하는 CLI나 앱을 하나도 찾지 못했습니다. |
 
 캐시 스키마, 테스트, 미리보기는 [개발자 가이드](docs/DEVELOPMENT.md)를 참고하세요.
+
+## 라이선스
+
+[MIT](LICENSE)

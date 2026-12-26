@@ -4,12 +4,14 @@
 
 UsageBar is a macOS menu bar app that shows the percentage of quota remaining for Claude, Codex, and Agy. It is written in AppleScript and AppleScriptObjC and uses macOS built-in tools.
 
+UsageBar is an unofficial project. It is not affiliated with or endorsed by Anthropic, OpenAI or Google.
+
 ![UsageBar menu in English, dark appearance](docs/images/menu-dark-en.png)
 ![UsageBar menu in Korean, light appearance](docs/images/menu-light-ko.png)
 
 ## Requirements
 
-- macOS 10.14 Mojave or later is the API minimum based on AppKit's effective appearance and Dark Aqua APIs. This is an API-based estimate of compatibility. Individual CLIs and apps may require a newer macOS version.
+- macOS. Developed and tested on macOS 26.2 with Apple silicon. The APIs it uses exist since macOS 10.14 Mojave, but older versions and Intel Macs are untested, and each CLI or app may need a newer macOS.
 - For each agent you want to monitor, install and sign in to its CLI (`claude`, `codex` or `agy`) or its desktop app (Claude, ChatGPT or Antigravity). UsageBar looks for CLIs on its own PATH, which starts with `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. It looks for an app in `/Applications` and `~/Applications` only when that agent has no CLI. An agent with neither is hidden from quota rows and bars, and its checkbox under **Agents to show** is disabled.
 
 ## Build, install and run
@@ -19,9 +21,12 @@ UsageBar has no Xcode project or package manager. The source is plain AppleScrip
 ### 1. Build
 
 ```sh
-cd path/to/usagebar
+git clone https://github.com/returnet/usagebar.git
+cd usagebar
 osascript build.applescript
 ```
+
+You can also download the source ZIP from the [Releases](https://github.com/returnet/usagebar/releases) page and run the last command in its folder. No Apple developer account is needed. Pass on the source rather than a built app, because macOS can block an unnotarized app that was downloaded.
 
 | Input | Output |
 | --- | --- |
@@ -191,11 +196,11 @@ When an agent has no CLI, UsageBar reads its desktop app instead. It never reads
 ### Codex and Agy
 
 - **Codex** requests `account/rateLimits/read` from `codex app-server`. If the live call produces no usable response or no window rows, it looks for the newest complete `token_count` event with a valid timestamp and a usable quota window in the tails of the five most recently modified `~/.codex/sessions/*/*/*/rollout-*.jsonl` logs.
-- **Agy** runs `agy usage` (`agy -p /usage` on versions without it) and parses the tab-separated remaining percentages and optional reset times for the five-hour and weekly windows in **Gemini** and **Claude / GPT**. A malformed percentage shows a usage error for that window. An unreadable reset time shows **Reset time unknown** and keeps the percentage.
+- **Agy** runs `agy usage` (`agy -p /usage` on versions without it) and parses the tab-separated remaining percentages and optional reset times for the five-hour and weekly windows in **Gemini** and **Claude / GPT**. A malformed percentage shows a usage error for that window. When Agy reports a window as `disabled`, as it does for the five-hour window once the weekly quota is used up, the row shows 0% with that error. An unreadable reset time shows **Reset time unknown** and keeps the percentage.
 
 ## Privacy and permissions
 
-UsageBar makes no direct network requests. The CLIs and app components it runs manage their own authentication and network activity. UsageBar talks to the temporary Antigravity server only on this Mac, using a random token it makes for that run. UsageBar requires neither Accessibility nor Screen Recording permission.
+UsageBar makes no direct network requests. The CLIs and app components it runs manage their own authentication and network activity. UsageBar talks to the temporary Antigravity server only on this Mac, using a random token it makes for that run. UsageBar requires neither Accessibility nor Screen Recording permission. It runs the Agy CLI without access to Desktop, Documents, Downloads, iCloud Drive and other cloud folders, because Agy looks for skills in places that can link there and macOS would ask you to let UsageBar in.
 
 The collector reads the Claude snapshot or app usage history and estimates usage from local Claude project logs, Codex rollout logs and read-only Agy conversation databases. It gets plan names from `claude auth status --json`, Codex rate limits and Agy's status line. At most once a day, it starts Agy in a private empty folder without sending any keys. The status line command filters account information in memory and writes only the validated plan name to a temporary file. UsageBar never opens credential files or the keychain.
 
@@ -220,3 +225,7 @@ The collector reads the Claude snapshot or app usage history and estimates usage
 | **No supported CLI or app installed** | The collector found none of the supported CLIs or apps. |
 
 See the [developer guide](docs/DEVELOPMENT.md) for the cache schema, tests, and previews.
+
+## License
+
+[MIT](LICENSE)

@@ -1,5 +1,5 @@
 -- Render the dropdown in both languages (light + dark) to PNG without opening the menu:
--- osascript tools/preview.applescript [OUT_DIR]   (default build/preview)
+-- osascript tools/preview.applescript [OUT_DIR [USAGE_JSON]]   (default build/preview and the app's own cache)
 use framework "AppKit"
 use scripting additions
 
@@ -12,6 +12,7 @@ on run argv
 	end if
 	do shell script "mkdir -p " & quoted form of outDir
 	set ui to load script ((root & "/build/UsageBar.app/Contents/Resources/Scripts/main.scpt") as POSIX file)
+	if (count of argv) > 1 then set ui's cachePathOverride to item 2 of argv
 	repeat with langCode in {"en", "ko"}
 		set ui's languageOverride to contents of langCode
 		ui's renderPreview(outDir & "/menu-light-" & langCode & ".png", false)
