@@ -39,6 +39,9 @@ assert_bundle() {
     if /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$plist_path" >/dev/null 2>&1; then
         fail "CFBundleIconName remains in $bundle_path"
     fi
+    if /usr/bin/xattr -r "$bundle_path" | grep -q com.apple.quarantine; then
+        fail "quarantine mark in $bundle_path"
+    fi
     /usr/bin/codesign --verify --deep --strict "$bundle_path"
 }
 
@@ -52,6 +55,8 @@ cp "$project_dir/build.applescript" "$source_dir/"
 /usr/bin/ditto "$project_dir/src" "$source_dir/src"
 mkdir "$source_dir/assets"
 cp "$project_dir/assets/UsageBar.icns" "$source_dir/assets/"
+# As in a source ZIP downloaded in a browser.
+/usr/bin/xattr -w com.apple.quarantine '0083;00000000;Safari;' "$source_dir/assets/UsageBar.icns"
 
 # Exercise the exact matcher before invoking any build. No app is launched.
 /usr/bin/osacompile -o "$test_dir/build.scpt" "$source_dir/build.applescript"

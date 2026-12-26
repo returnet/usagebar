@@ -75,8 +75,9 @@ on compileBundle(projectDir, stagedPath)
 	my runCommand("/usr/bin/plutil", {"-replace", "CFBundleName", "-string", "UsageBar", plistPath})
 	my runCommand("/usr/bin/plutil", {"-replace", "CFBundleShortVersionString", "-string", appVersion, plistPath})
 	my runCommand("/usr/bin/plutil", {"-replace", "CFBundleVersion", "-string", appVersion, plistPath})
-	-- -X leaves behind the quarantine mark of a source ZIP downloaded in a browser.
-	my runCommand("/bin/cp", {"-X", projectDir & "/assets/UsageBar.icns", contentsPath & "/Resources/applet.icns"})
+	my runCommand("/bin/cp", {projectDir & "/assets/UsageBar.icns", contentsPath & "/Resources/applet.icns"})
+	-- The copy inherits the quarantine mark of a source ZIP downloaded in a browser.
+	my runCommand("/usr/bin/xattr", {"-c", contentsPath & "/Resources/applet.icns"})
 	my runCommand("/bin/rm", {"-f", contentsPath & "/Resources/Assets.car"})
 	my runCommand("/usr/bin/plutil", {"-replace", "CFBundleIconFile", "-string", "applet.icns", plistPath})
 	set bundleInfo to current application's NSDictionary's dictionaryWithContentsOfFile:plistPath
