@@ -50,7 +50,7 @@ The app is built and signed on your own Mac, so Gatekeeper does not quarantine i
 open ~/Applications/UsageBar.app
 ```
 
-You can also double-click it in Finder or launch it from Spotlight. An icon appears in the menu bar, and there is no Dock icon or window. Quit it from its menu (**Quit UsageBar**, ⌘Q).
+You can also double-click it in Finder or launch it from Spotlight. An icon appears in the menu bar, and there is no Dock icon or window. Quit it from its menu (**Quit UsageBar**, ⌘Q). If it runs for seven days without a restart, it restarts itself, waiting until the menu is closed and no refresh is running.
 
 ### 4. Start at login
 
@@ -191,7 +191,7 @@ When an agent has no CLI, UsageBar reads its desktop app instead. It never reads
 ### Codex and Agy
 
 - **Codex** requests `account/rateLimits/read` from `codex app-server`. If the live call produces no usable response or no window rows, it looks for the newest complete `token_count` event with a valid timestamp and a usable quota window in the tails of the five most recently modified `~/.codex/sessions/*/*/*/rollout-*.jsonl` logs.
-- **Agy** runs `agy -p /usage` and parses the tab-separated remaining percentages and optional reset times for the five-hour and weekly windows in **Gemini** and **Claude / GPT**. A malformed percentage shows a usage error for that window. An unreadable reset time shows **Reset time unknown** and keeps the percentage.
+- **Agy** runs `agy usage` (`agy -p /usage` on versions without it) and parses the tab-separated remaining percentages and optional reset times for the five-hour and weekly windows in **Gemini** and **Claude / GPT**. A malformed percentage shows a usage error for that window. An unreadable reset time shows **Reset time unknown** and keeps the percentage.
 
 ## Privacy and permissions
 

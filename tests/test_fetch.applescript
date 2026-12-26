@@ -229,6 +229,10 @@ on run argv
 			return snapshotPath & ".app"
 		end claudeAppData
 
+		on startReads(hiddenNames, nowE)
+			-- never the real CLIs
+		end startReads
+
 		on codexLive(codexCmd)
 			if failCodex then error "fixture failure"
 			return codexLiveLimits
@@ -302,6 +306,30 @@ on run argv
 	my testAccounting(f, fixtureDir, root)
 	do shell script "rm -rf " & quoted form of fixtureDir
 
+	set startedAt to f's nowEpoch()
+	repeat with tagText in {"one", "two", "three"}
+		f's startRead("/bin/sleep 1; echo " & tagText, 5, "")
+	end repeat
+	set outputs to {}
+	repeat with tagText in {"three", "one", "two"}
+		set end of outputs to f's runWithDeadline("/bin/sleep 1; echo " & tagText, 5)
+	end repeat
+	my check("reads started ahead run at once and keep their own output", {outputs, (f's nowEpoch()) - startedAt < 2.5}, {{"three", "one", "two"}, true})
+	f's startRead("exit 7", 5, "")
+	my check("a read started ahead keeps its status", my deadlineExit(f, "exit 7", 5), 7)
+	set boxedCat to "/usr/bin/sandbox-exec -p " & quoted form of f's agySandbox() & " /bin/ls "
+	my check("agy cannot read personal folders", my deadlineExit(f, boxedCat & "\"$HOME/Documents\"", 5) is 0, false)
+	my check("agy can read its own folders", my deadlineExit(f, boxedCat & "\"$HOME/Library/Caches\"", 5) is 0, true)
+	set agyWindow to "Claude and GPT models" & tab & "Five Hour Limit Remaining" & tab
+	set offRow to item 1 of f's parseAgy(agyWindow & "disabled", 0)
+	set oddRow to item 1 of f's parseAgy(agyWindow & "soon", 0)
+	my check("a window that Agy switched off differs from unreadable usage", {|state| of offRow, |error_detail| of offRow, |state| of oddRow, |error_detail| of oddRow}, {"error", "quota_disabled", "error", "invalid_usage"})
+	set agyCmd to f's agyUsageCommand()
+	repeat with agyCase in {{"  usage   Show account quota usage", "usage"}, {"  update  Update CLI", "-p /usage"}}
+		set fakeAgy to "agy() { if [ \"$1\" = --help ]; then echo '" & item 1 of agyCase & "'; else echo \"$@\"; fi; }; box() { shift 2; \"$@\"; }; "
+		set plainCmd to ((current application's NSString's stringWithString:agyCmd)'s stringByReplacingOccurrencesOfString:"/usr/bin/sandbox-exec" withString:"box") as text
+		my check("agy command for a CLI listing " & item 1 of agyCase, f's runWithDeadline(fakeAgy & plainCmd, 5), item 2 of agyCase)
+	end repeat
 	my check("deadline preserves command output", f's runWithDeadline("printf ok", 5), "ok")
 	set deadlineStart to f's nowEpoch()
 	set deadlineStatus to my deadlineExit(f, "trap '' TERM; /bin/sleep 15 | /bin/cat", 1)

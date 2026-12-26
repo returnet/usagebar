@@ -76,6 +76,10 @@ on compileBundle(projectDir, stagedPath)
 	my runCommand("/bin/rm", {"-f", contentsPath & "/Resources/Assets.car"})
 	my runCommand("/usr/bin/plutil", {"-replace", "CFBundleIconFile", "-string", "applet.icns", plistPath})
 	set bundleInfo to current application's NSDictionary's dictionaryWithContentsOfFile:plistPath
+	-- osacompile declares camera, contacts, photos and more. UsageBar uses none of them.
+	repeat with keyRef in (bundleInfo's allKeys() as list)
+		if (contents of keyRef) ends with "UsageDescription" then my runCommand("/usr/bin/plutil", {"-remove", contents of keyRef, plistPath})
+	end repeat
 	if (bundleInfo's objectForKey:"CFBundleIconName") is not missing value then
 		my runCommand("/usr/bin/plutil", {"-remove", "CFBundleIconName", plistPath})
 	end if

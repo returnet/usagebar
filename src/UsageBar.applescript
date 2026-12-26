@@ -24,6 +24,9 @@ property nextMultipleReset : 0
 property resetLabels : {}
 property footerItem : missing value
 property tickSeconds : 10
+property RESTART_AFTER : 604800 -- start afresh after running this long
+property launchedEpoch : 0
+property restarted : false -- a new copy is running and this one is on its way out
 property REFRESH_INTERVAL : 300 -- background refresh while nobody is looking
 property OPEN_COOLDOWN : 60 -- opening the menu fetches at once, at most this often
 property FETCH_TIMEOUT : 60 -- switch the footer to a delay message after this
@@ -42,6 +45,7 @@ property menuOpen : false
 property openTimer : missing value
 property settingsMenu : missing value
 property settingsOpen : false
+property builtState : missing value -- what the built menu depends on besides time (menuState); missing value: build again
 property rebuildWanted : false -- a rebuild would close the open Settings submenu or end a drag, so it waits
 property AGENTS : {"Claude", "Codex", "Agy"}
 property allRows : {} -- cached rows of installed agents, including those switched off
@@ -152,10 +156,42 @@ on run
 	my startMonitoring()
 end run
 
+-- The applet never frees a progress object that it makes for each idle call, about 1.3 KB
+-- (measured on macOS 26.2), so a timer does the regular work and idle hardly ever runs.
 on idle
-	my serviceRefresh()
-	return tickSeconds
+	return 86400
 end idle
+
+on tick:aTimer
+	if restarted then
+		quit
+		return
+	end if
+	my serviceRefresh()
+	if my restartDue(my nowEpoch()) then my restartApp()
+end tick:
+
+-- Never while the menu is open or a collection is running.
+on restartDue(nowE)
+	if launchedEpoch is 0 or menuOpen or fetchTask is not missing value then return false
+	return nowE - launchedEpoch ≥ RESTART_AFTER
+end restartDue
+
+-- Quit only once the new copy is running. If it cannot start, carry on and try again in an hour.
+on restartApp()
+	set launchedCopy to missing value
+	try
+		set appURL to current application's NSBundle's mainBundle()'s bundleURL()
+		-- 524288 + 512: NSWorkspaceLaunchNewInstance, NSWorkspaceLaunchWithoutActivation
+		set launchedCopy to current application's NSWorkspace's sharedWorkspace()'s launchApplicationAtURL:appURL options:524800 configuration:(current application's NSDictionary's dictionary()) |error|:(missing value)
+	end try
+	if launchedCopy is missing value then
+		set launchedEpoch to (my nowEpoch()) - RESTART_AFTER + 3600
+		return
+	end if
+	set restarted to true
+	quit
+end restartApp
 
 -- ---------------------------------------------------------------- refresh policy
 
@@ -170,7 +206,9 @@ on monotonicTime()
 end monotonicTime
 
 on startMonitoring()
+	set launchedEpoch to my nowEpoch()
 	my registerObservers()
+	current application's NSTimer's scheduledTimerWithTimeInterval:tickSeconds target:me selector:"tick:" userInfo:(missing value) repeats:true
 	my startScheduledFetch(REFRESH_INTERVAL * (my refreshScale()), my isSuppressed())
 end startMonitoring
 
@@ -185,6 +223,9 @@ on serviceRefresh()
 		else
 			my updateMenuTiming()
 		end if
+	else if cacheChanged and theMenu is not missing value then
+		-- Build now, so that the menu opens at once later.
+		my performSelectorOnMainThread:"prepareMenu:" withObject:(missing value) waitUntilDone:true
 	end if
 end serviceRefresh
 
@@ -351,7 +392,8 @@ end quit
 
 on cachePath()
 	if cachePathOverride is not missing value then return cachePathOverride
-	return (POSIX path of (path to home folder)) & "Library/Caches/UsageBar/usage.json"
+	-- "path to home folder" leaks about 350 bytes a call, and this runs on every tick.
+	return (current application's NSHomeDirectory() as text) & "/Library/Caches/UsageBar/usage.json"
 end cachePath
 
 on startFetch()
@@ -421,6 +463,7 @@ on reloadIfChanged()
 	end try
 	set allRows to nextRows
 	set usageRows to my arrangedRows(nextRows)
+	set builtState to missing value
 	set absentAgents to nextAbsent
 	set updatedEpoch to nextUpdated
 	set lastCacheData to rawJSON
@@ -665,6 +708,7 @@ on errorText(rowRec)
 		set code to |error| of rowRec
 		set detail to |error_detail| of rowRec
 		if code is "cli_error" and detail is not "" then return my tr(code) & " (" & detail & ")"
+		if detail is "quota_disabled" then return my tr("invalid_usage")
 		if code is "read_failed" and detail is in {"invalid_usage", "invalid_reset", "invalid_window"} then return my tr(detail)
 		return my tr(code)
 	on error
@@ -1653,7 +1697,7 @@ on menuWillOpen:aMenu
 	my startScheduledFetch(OPEN_COOLDOWN * (my refreshScale()), false)
 	set draggedAgent to ""
 	set pointerDown to true -- the click that opened the menu may still be held
-	my buildMenu()
+	my prepareMenu:(missing value)
 	my startDragTimer(0.05)
 	-- idle does not run while the menu tracks; poll the cache in common modes instead
 	set openTimer to current application's NSTimer's timerWithTimeInterval:1 target:me selector:"pollWhileOpen:" userInfo:(missing value) repeats:true
@@ -1668,7 +1712,10 @@ on menuDidClose:aMenu
 	set settingsOpen to false
 	set menuOpen to false
 	my stopDragTimer()
-	if draggedAgent is not "" then my endDrag()
+	if draggedAgent is not "" then
+		my endDrag()
+		set builtState to missing value -- the drag dimmed a panel
+	end if
 	if openTimer is not missing value then
 		openTimer's invalidate()
 		set openTimer to missing value
@@ -1944,8 +1991,24 @@ on settingsMenuItem()
 	return parentItem
 end settingsMenuItem
 
+-- Preferences and flags that change the menu's items. New rows clear builtState instead.
+on menuState()
+	set hasFooter to updatedEpoch > 0 or cacheReadFailed or fetchInFlight or fetchIssue is not ""
+	return {my isDark(), my uiLanguage(), my languageChoice(), my iconStyle(), my iconColored(), my paceDeltaEnabled(), my costsEnabled(), my refreshStep(), my agentOrder(), my hiddenAgents(), hasFooter, fetchInFlight and usageRows is {}}
+end menuState
+
+-- Building takes about 15 times as long as updating the times, so keep a menu that is still right.
+on prepareMenu:sender
+	if rebuildWanted or builtState is missing value or builtState is not my menuState() then
+		my buildMenu()
+	else
+		my updateMenuTiming()
+	end if
+end prepareMenu:
+
 on buildMenu()
 	set rebuildWanted to false
+	set builtState to my menuState()
 	set curDark to my isDark()
 	set nextMultipleReset to 0
 	theMenu's removeAllItems()
@@ -2040,7 +2103,17 @@ on buildMenu()
 				set end of sectionRows to v
 				set lastSub to sb
 			end if
-			if (|state| of r) is "error" then
+			if (|state| of r) is "error" and (|error_detail| of r) is "quota_disabled" then
+				-- Nothing is left to use, so draw an empty bar, with the error where the reset time goes.
+				set v to my mkView(38)
+				my mkLabel(v, my pctText(0), 15, wSemi, my stateText("crit"), ROW_X - 12, 6, 54, 20, alignR, true)
+				set cx to ROW_X + 52
+				set cw to W - ROW_X - cx
+				my mkLabel(v, my windowText(|label| of r), 12, wReg, lab, cx, 18, 60, 16, alignL, false)
+				my mkLabel(v, "▲ " & my errorText(r), 11, wReg, my tone("warnT"), cx + 60, 18, cw - 60, 14, alignR, false)
+				my mkBar(v, cx, 8, cw, 6, 0, -1, |key| of r, "crit")
+				set end of sectionRows to v
+			else if (|state| of r) is "error" then
 				set v to my mkView(24)
 				set errorLabel to my errorText(r)
 				set lbl to my windowText(|label| of r)

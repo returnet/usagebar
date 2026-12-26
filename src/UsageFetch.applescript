@@ -16,6 +16,7 @@ property hiddenOverride : missing value -- tests only: stands in for the app's h
 property costAnalysisOverride : missing value -- tests only: overrides the app's costAnalysis pref
 property AGY_APP_TIMEOUT : 25
 property PATH_PREFIX : "PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH "
+property startedReads : {} -- {command, task} for reads that are already running
 property APP_FOLDERS : {"/Applications", "~/Applications"} -- searched only when a CLI is missing
 
 on run argv
@@ -42,6 +43,7 @@ end run
 -- Agents switched off in the menu are not read at all.
 on collectRows(nowE)
 	set hiddenNames to my hiddenAgents()
+	my startReads(hiddenNames, nowE)
 	set rowList to {}
 	repeat with nameRef in {"Claude", "Codex", "agy"}
 		set agentName to contents of nameRef
@@ -55,6 +57,33 @@ on collectRows(nowE)
 	end repeat
 	return rowList
 end collectRows
+
+-- The CLIs mostly wait for the network, so let them all wait at once. agentRows then
+-- asks for the same commands and gets the ones already running.
+on startReads(hiddenNames, nowE)
+	set startedReads to {}
+	if "Claude" is not in hiddenNames then
+		try
+			set claudeCmd to my claudeCommand(nowE)
+			if claudeCmd is not "" then my startRead(my claudeUsageCommand(claudeCmd), CLAUDE_TIMEOUT, "")
+		end try
+	end if
+	if "Codex" is not in hiddenNames then
+		try
+			set codexCmd to my cliCommand("codex")
+			if codexCmd is not "" then my startRead(my codexServerCommand(codexCmd), CODEX_TIMEOUT, my codexRequests())
+		end try
+	end if
+	if "Agy" is not in hiddenNames then
+		try
+			if my cliExists("agy") then my startRead(my agyUsageCommand(), AGY_TIMEOUT, "")
+		end try
+	end if
+end startReads
+
+on startRead(cmd, timeoutSec, rpcRequests)
+	set end of startedReads to {cmd, my startTask(cmd, timeoutSec, rpcRequests)}
+end startRead
 
 on agentRows(agentName, nowE)
 	if agentName is "Codex" then return my codexRows(nowE, true)
@@ -123,10 +152,7 @@ on cacheDir()
 	return p
 end cacheDir
 
--- A local command: it sends no prompt and uses no tokens. Returns {} on any failure.
-on claudeLiveRows(nowE)
-	set claudeCmd to my claudeCommand(nowE)
-	if claudeCmd is "" then return {}
+on claudeUsageCommand(claudeCmd)
 	-- Keep only the two account-wide windows. Drop everything else inside the pipe.
 	set filterLimits to "use JSON::PP;
 my %keep;
@@ -141,10 +167,16 @@ while (my $line = <STDIN>) {
     }
 }
 print encode_json(\\%keep);"
-	set cmd to "set -o pipefail; cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & claudeCmd & " -p /usage --safe-mode --no-session-persistence --verbose --output-format stream-json </dev/null | /usr/bin/perl -e " & quoted form of filterLimits
+	return "set -o pipefail; cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & claudeCmd & " -p /usage --safe-mode --no-session-persistence --verbose --output-format stream-json </dev/null | /usr/bin/perl -e " & quoted form of filterLimits
+end claudeUsageCommand
+
+-- A local command: it sends no prompt and uses no tokens. Returns {} on any failure.
+on claudeLiveRows(nowE)
+	set claudeCmd to my claudeCommand(nowE)
+	if claudeCmd is "" then return {}
 	set rowList to {}
 	try
-		set liveLimits to my parseJSON(my runWithDeadline(cmd, CLAUDE_TIMEOUT))
+		set liveLimits to my parseJSON(my runWithDeadline(my claudeUsageCommand(claudeCmd), CLAUDE_TIMEOUT))
 		repeat with pair in {{"session", "5h"}, {"weekly_all", "7d"}}
 			set win to my dictValue(liveLimits, item 1 of pair)
 			if win is not missing value then
@@ -487,7 +519,19 @@ on runWithDeadline(cmd, timeoutSec)
 	return my runSupervised(cmd, timeoutSec, "")
 end runWithDeadline
 
+-- Commands started ahead by startReads are finished here. Others run now.
 on runSupervised(cmd, timeoutSec, rpcRequests)
+	repeat with i from 1 to count of startedReads
+		set {startedCmd, startedTask} to item i of startedReads
+		if startedCmd is cmd then
+			set item i of startedReads to {"", missing value}
+			return my finishTask(startedTask)
+		end if
+	end repeat
+	return my finishTask(my startTask(cmd, timeoutSec, rpcRequests))
+end runSupervised
+
+on startTask(cmd, timeoutSec, rpcRequests)
 	set supervisor to "use strict;
 use warnings;
 use POSIX qw(setpgid WNOHANG);
@@ -561,8 +605,36 @@ my $status = $?;
 alarm 0;
 exit(($status & 127) ? 128 + ($status & 127) : $status >> 8) if $status;
 print $output;"
-	return do shell script "/usr/bin/perl -e " & quoted form of supervisor & " -- " & quoted form of cmd & " " & (timeoutSec as integer) & " " & quoted form of rpcRequests
-end runSupervised
+	set perlTask to current application's NSTask's alloc()'s init()
+	perlTask's setExecutableURL:(current application's NSURL's fileURLWithPath:"/usr/bin/perl")
+	perlTask's setArguments:{"-e", supervisor, "--", cmd, (timeoutSec as integer) as text, rpcRequests}
+	perlTask's setStandardInput:(current application's NSFileHandle's fileHandleWithNullDevice())
+	perlTask's setStandardOutput:(current application's NSPipe's pipe())
+	perlTask's setStandardError:(current application's NSPipe's pipe())
+	if not ((perlTask's launchAndReturnError:(missing value)) as boolean) then error "Could not start a collection command"
+	return perlTask
+end startTask
+
+-- The output without its last line break, or an error with the command's exit status.
+on finishTask(perlTask)
+	set outData to perlTask's standardOutput()'s fileHandleForReading()'s readDataToEndOfFile()
+	set errData to perlTask's standardError()'s fileHandleForReading()'s readDataToEndOfFile()
+	perlTask's waitUntilExit()
+	set exitCode to (perlTask's terminationStatus()) as integer
+	if exitCode is not 0 then error my utf8Text(errData) number exitCode
+	set outTxt to my utf8Text(outData)
+	if outTxt ends with linefeed then
+		if outTxt is linefeed then return ""
+		return text 1 thru -2 of outTxt
+	end if
+	return outTxt
+end finishTask
+
+on utf8Text(rawData)
+	set decoded to current application's NSString's alloc()'s initWithData:rawData encoding:(current application's NSUTF8StringEncoding)
+	if decoded is missing value then error "Invalid UTF-8 output"
+	return decoded as text
+end utf8Text
 
 -- ---------------------------------------------------------------- Claude
 
@@ -640,13 +712,20 @@ end claudeAppRows
 
 -- ---------------------------------------------------------------- Codex
 
-on codexLive(codexCmd)
+on codexServerCommand(codexCmd)
+	return "cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & "exec " & codexCmd & " app-server"
+end codexServerCommand
+
+on codexRequests()
 	set r1 to "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"usagebar\",\"version\":\"0.1\"}}}"
 	set r2 to "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"
 	set r3 to "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/rateLimits/read\",\"params\":{}}"
-	set cmd to "cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & "exec " & codexCmd & " app-server"
+	return r1 & linefeed & r2 & linefeed & r3 & linefeed
+end codexRequests
+
+on codexLive(codexCmd)
 	try
-		set outTxt to my runSupervised(cmd, CODEX_TIMEOUT, r1 & linefeed & r2 & linefeed & r3 & linefeed)
+		set outTxt to my runSupervised(my codexServerCommand(codexCmd), CODEX_TIMEOUT, my codexRequests())
 		set msg to my parseJSON(outTxt)
 		if my dictValue(msg, "error") is not missing value then return missing value
 		return my dictValue(my dictValue(msg, "result"), "rateLimits")
@@ -822,6 +901,8 @@ on parseAgy(txt, nowE)
 				if (count of cols) ≥ 3 then set pctTxt to my trimText(item 3 of cols)
 				set windowRow to my errorRow(grp, "read_failed", "invalid_usage")
 				set |label| of windowRow to lbl
+				-- Agy switches the five-hour window off once the weekly quota is used up.
+				if my lowerText(pctTxt) is "disabled" then set |error_detail| of windowRow to "quota_disabled"
 				if (pctShape's evaluateWithObject:pctTxt) as boolean then
 					set remainingPct to (current application's NSString's stringWithString:pctTxt)'s doubleValue()
 					if remainingPct ≤ 100 then
@@ -841,15 +922,34 @@ on parseAgy(txt, nowE)
 	return rowList
 end parseAgy
 
+-- Agy looks for skills in places such as ~/.agents, which can lead into iCloud Drive. macOS then
+-- asks the user to let UsageBar in. Reading quota needs none of these folders, so shut them off.
+on agySandbox()
+	set homePath to current application's NSHomeDirectory()
+	set folderRules to ""
+	repeat with folderName in {"Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/CloudStorage"}
+		set folderPath to (homePath's stringByAppendingPathComponent:folderName)
+		set folderPath to folderPath's stringByReplacingOccurrencesOfString:"\\" withString:"\\\\"
+		set folderPath to (folderPath's stringByReplacingOccurrencesOfString:"\"" withString:"\\\"") as text
+		set folderRules to folderRules & " (subpath \"" & folderPath & "\")"
+	end repeat
+	return "(version 1)(allow default)(deny file-read* file-write*" & folderRules & ")"
+end agySandbox
+
+-- "agy usage" gives the same report as print mode, sooner. Older versions lack it.
+on agyUsageCommand()
+	set boxed to "/usr/bin/sandbox-exec -p " & quoted form of my agySandbox() & " agy "
+	return "cd " & quoted form of my cacheDir() & " || exit 1; export " & PATH_PREFIX & "; if " & boxed & "--help 2>&1 </dev/null | /usr/bin/grep -q '^  usage '; then " & boxed & "usage; else " & boxed & "-p /usage; fi"
+end agyUsageCommand
+
 on agyRows(nowE)
 	if not (my cliExists("agy")) then
 		set serverPath to my appBinary("agy")
 		if serverPath is "" then return {my absentRow("agy")}
 		return my agyAppRows(serverPath, nowE)
 	end if
-	set cmd to "cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & "exec agy -p /usage"
 	try
-		set outTxt to my runWithDeadline(cmd, AGY_TIMEOUT)
+		set outTxt to my runWithDeadline(my agyUsageCommand(), AGY_TIMEOUT)
 	on error errMsg number errNum
 		if errNum = 143 and errMsg contains "UsageBar collection deadline expired" then return {my errorRow("agy", "timeout", "")}
 		if errNum = 127 and not my cliExists("agy") then return {my absentRow("agy")}
@@ -868,7 +968,7 @@ on agyAppRows(serverPath, nowE)
 use JSON::PP qw(decode_json);
 use HTTP::Tiny;
 use POSIX qw(WNOHANG);
-my ($server, $data) = @ARGV;
+my ($server, $data, $rules) = @ARGV;
 umask 0077;
 mkdir $data;
 open my $random, '<', '/dev/urandom' or die;
@@ -887,7 +987,7 @@ if (!$pid) {
     open STDOUT, '>&', $out or die;
     open STDERR, '>&', $out or die;
     # Signed out, the server must never open a browser window.
-    exec '/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny process-exec (literal \"/usr/bin/open\"))(deny lsopen)',
+    exec '/usr/bin/sandbox-exec', '-p', $rules . '(deny process-exec (literal \"/usr/bin/open\"))(deny lsopen)',
         $server, qw(--standalone --exit_on_stdin_close --override_ide_name=antigravity --override_user_agent_name=antigravity
         --subclient_type=hub --http_server_port=0 --https_server_port=0 --app_data_dir=antigravity --disable_telemetry), \"--gemini_dir=$data\";
     exit 127;
@@ -941,7 +1041,7 @@ for (1..50) {
 exit 1 if $failed;
 print $result;"
 	try
-		set outTxt to my runWithDeadline("exec /usr/bin/perl -e " & quoted form of askServer & " -- " & quoted form of serverPath & " " & quoted form of (my cacheDir() & "/antigravity"), AGY_APP_TIMEOUT)
+		set outTxt to my runWithDeadline("exec /usr/bin/perl -e " & quoted form of askServer & " -- " & quoted form of serverPath & " " & quoted form of (my cacheDir() & "/antigravity") & " " & quoted form of my agySandbox(), AGY_APP_TIMEOUT)
 	on error errMsg number errNum
 		if errNum = 143 and errMsg contains "UsageBar collection deadline expired" then return {my errorRow("agy", "timeout", "")}
 		return {my errorRow("agy", "read_failed", "")}
@@ -1084,7 +1184,7 @@ exec /usr/bin/expect -N -n -c \"$2\""
 	set workPath to do shell script "/usr/bin/mktemp -d " & quoted form of (cdir & "/agy.XXXXXXXX")
 	set planName to ""
 	try
-		set cmd to "export " & PATH_PREFIX & "; exec /bin/bash -c " & quoted form of wrapper & " sh " & quoted form of workPath & " " & quoted form of probe & " " & ownerPID & " " & quoted form of statusCommand
+		set cmd to "export " & PATH_PREFIX & "; exec /usr/bin/sandbox-exec -p " & quoted form of my agySandbox() & " /bin/bash -c " & quoted form of wrapper & " sh " & quoted form of workPath & " " & quoted form of probe & " " & ownerPID & " " & quoted form of statusCommand
 		set planName to my runWithDeadline(cmd, 15)
 	end try
 	current application's NSFileManager's defaultManager()'s removeItemAtPath:workPath |error|:(missing value)

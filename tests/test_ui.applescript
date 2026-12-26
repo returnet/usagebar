@@ -687,6 +687,52 @@ on runCacheTests(ui, tempDir, fm)
 	my check("settings options", optionTitles, {"Display", "Cost analysis", "Language", ""})
 	my check("settings hold the slider", ((ui's settingsMenu's itemAtIndex:3)'s view()) is not missing value, true)
 
+	-- A window that Agy switched off shows 0% and its error. Other errors show no percentage.
+	set savedRows to ui's usageRows
+	set offRow to {|group|:"agy Claude/GPT", |agent|:"Agy", |key|:"agy2", |sub|:"Claude / GPT", |label|:"5h", |used|:-1, |remaining|:-1, |state|:"error", |pace|:-1, |reset|:0, |reset_expired|:false, |age|:-1, |error|:"read_failed", |error_detail|:"quota_disabled", |absent|:false}
+	set shownTexts to {}
+	repeat with detailRef in {"quota_disabled", "invalid_usage"}
+		copy offRow to testRow
+		set |error_detail| of testRow to contents of detailRef
+		set ui's usageRows to {testRow}
+		ui's buildMenu()
+		set labels to my menuText(ui)
+		set shownTexts to shownTexts & {labels contains "0%", labels contains "▲"}
+	end repeat
+	set ui's usageRows to savedRows
+	ui's buildMenu()
+	my check("switched-off window looks used up and keeps its error", shownTexts, {true, true, false, true})
+
+	-- The app starts afresh after seven days, but not under an open menu or a running fetch.
+	set savedState to {ui's launchedEpoch, ui's menuOpen, ui's fetchTask}
+	set {ui's launchedEpoch, ui's menuOpen, ui's fetchTask} to {1000, false, missing value}
+	set dueTimes to {ui's restartDue(1000 + 604799), ui's restartDue(1000 + 604800)}
+	set ui's menuOpen to true
+	set end of dueTimes to ui's restartDue(1000 + 604800)
+	set {ui's menuOpen, ui's fetchTask} to {false, current application's NSObject's alloc()'s init()}
+	set end of dueTimes to ui's restartDue(1000 + 604800)
+	set {ui's launchedEpoch, ui's menuOpen, ui's fetchTask} to savedState
+	my check("weekly restart waits for the menu and the collector", dueTimes, {false, true, false, false})
+
+	-- Opening keeps a menu that is still right, and builds it again after a change.
+	set builtSettings to ui's settingsMenu
+	ui's menuDidClose:(missing value)
+	ui's menuWillOpen:(missing value)
+	set keptMenu to (builtSettings's isEqual:(ui's settingsMenu)) as boolean
+	ui's menuDidClose:(missing value)
+	set savedCosts to ui's costsOverride
+	set ui's costsOverride to not (ui's costsEnabled())
+	ui's menuWillOpen:(missing value)
+	my check("an unchanged menu is kept and a changed option rebuilds it", {keptMenu, (builtSettings's isEqual:(ui's settingsMenu)) as boolean}, {true, false})
+	ui's menuDidClose:(missing value)
+	set ui's costsOverride to savedCosts
+	set ui's lastCacheData to missing value
+	ui's serviceRefresh()
+	set builtSettings to ui's settingsMenu
+	my check("new data prepares the closed menu", ui's builtState is ui's menuState(), true)
+	ui's menuWillOpen:(missing value)
+	my check("the prepared menu opens as it is", (builtSettings's isEqual:(ui's settingsMenu)) as boolean, true)
+
 	-- A rebuild waits while Settings is open, since it would close the submenu.
 	set openSettings to ui's settingsMenu
 	ui's menuWillOpen:openSettings

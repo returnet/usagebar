@@ -25,6 +25,9 @@ assert_bundle() {
     plist_path="$bundle_path/Contents/Info.plist"
     test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$plist_path")" = true ||
         fail "LSUIElement must be true in $bundle_path"
+    if /usr/bin/plutil -p "$plist_path" | grep -q UsageDescription; then
+        fail "unused permission descriptions in $bundle_path"
+    fi
     test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist_path")" = local.usagebar.UsageBar ||
         fail "Wrong bundle identifier in $bundle_path"
     test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist_path")" = applet.icns ||
