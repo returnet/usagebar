@@ -118,6 +118,47 @@ while (my $c = $s->accept) {
 	set f's APP_FOLDERS to {}
 end testAppSources
 
+on testAutoStart(f, tmpDir)
+	set weekly to {|agent|:"Claude", |label|:"7d", |error|:"", |reset|:90000, |remaining|:50, |age|:0}
+	set busyRow to {|agent|:"Claude", |label|:"5h", |error|:"", |reset|:5000, |remaining|:80, |age|:0}
+	set ended to {|agent|:"Claude", |label|:"5h", |error|:"", |reset|:900, |remaining|:100, |age|:0}
+	set spent to {|agent|:"Claude", |label|:"7d", |error|:"", |reset|:90000, |remaining|:0, |age|:0}
+	set oldRow to {|agent|:"Claude", |label|:"7d", |error|:"", |reset|:90000, |remaining|:50, |age|:600}
+	my check("auto-start only for a live, idle 5h window with weekly quota", {f's autoStartDue({busyRow, weekly}, 1000), f's autoStartDue({ended, weekly}, 1000), f's autoStartDue({weekly}, 1000), f's autoStartDue({spent}, 1000), f's autoStartDue({oldRow}, 1000), f's autoStartDue({}, 1000)}, {false, true, true, false, false, false})
+
+	set dirPath to tmpDir & "/auto start"
+	do shell script "mkdir -p " & quoted form of dirPath
+	script starter
+		property parent : f
+		property enabled : false
+		property sent : 0
+		on autoStartOn()
+			return enabled
+		end autoStartOn
+		on claudeCommand(nowE)
+			return "claude"
+		end claudeCommand
+		on claudeStartCommand(claudeCmd)
+			return "true"
+		end claudeStartCommand
+		on runWithDeadline(cmd, timeoutSec)
+			set sent to sent + 1
+			return ""
+		end runWithDeadline
+		on claudeLiveRows(nowE)
+			return {}
+		end claudeLiveRows
+	end script
+	starter's autoStartClaude({weekly}, dirPath, 1000)
+	my check("auto-start is off by default", starter's sent, 0)
+	set starter's enabled to true
+	starter's autoStartClaude({weekly}, dirPath, 1000)
+	starter's autoStartClaude({weekly}, dirPath, 1100)
+	my check("auto-start does not repeat at once", starter's sent, 1)
+	starter's autoStartClaude({weekly}, dirPath, 1900)
+	my check("auto-start retries later", starter's sent, 2)
+end testAutoStart
+
 on run argv
 	set root to do shell script "cd " & quoted form of (POSIX path of ((path to me as text) & "::")) & "/.. && pwd"
 	set f to load script ((root & "/build/UsageBar.app/Contents/Resources/fetch.scpt") as POSIX file)
@@ -626,6 +667,7 @@ on testCollectorProcesses(f, root)
 		my check("live timeout returns before natural exit (" & elapsed & " seconds)", elapsed < 12, true)
 		my testAgyCommand(processFetcher, tempHome, binDir)
 		my testCollectorEntry(f, root, tmpDir & "/collector home")
+		my testAutoStart(f, tmpDir)
 	on error errMsg number errNum
 		set f's PATH_PREFIX to oldPrefix
 		set f's CODEX_TIMEOUT to oldTimeout

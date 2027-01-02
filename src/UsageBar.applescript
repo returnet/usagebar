@@ -76,6 +76,9 @@ property paceDeltaOverride : missing value -- preview/tests only: overrides the 
 property languageOverride : missing value -- preview/tests only: overrides the language pref
 property costsOverride : missing value -- preview/tests only: overrides the costAnalysis pref
 property stepOverride : missing value -- preview/tests only: stands in for the refreshStep pref
+property autoStartOverride : missing value -- tests only: overrides the autoStartClaude pref
+property AUTOSTART_RETRY : 900
+property lastAutoStartFetch : missing value -- monotonic time
 property refetchWanted : false -- something was turned on during a fetch that may have skipped it
 property forceDark : missing value -- preview only: true/false overrides the system appearance
 property cachePathOverride : missing value -- tests only
@@ -136,6 +139,7 @@ property localizedStrings : {¬
 	|invalid_reset|:{"Couldn’t read reset time", "리셋 시간을 읽을 수 없음"}, ¬
 	|invalid_window|:{"Couldn’t read usage window", "사용량 기간을 읽을 수 없음"}} & {¬
 	|cost_tip|:{"Weekly API price estimate / subscription cost. The cost is one week of the plan times the quota used or the time elapsed, whichever is larger, so running below pace lowers x. x is the API estimate divided by that cost. ≥ marks a lower bound. Without a valid weekly reset, amounts cover the last 7 days.", "주간 API 요금 추정액 / 구독료입니다. 구독료는 1주 요금에 쿼터 사용률과 시간 경과율 중 큰 값을 곱합니다. 페이스보다 덜 쓰면 x가 낮아집니다. x는 API 추정액이 구독료의 몇 배인지 나타냅니다. ≥는 최솟값입니다. 유효한 주간 리셋 시각이 없으면 최근 7일을 계산합니다."}, ¬
+	|auto_start|:{"Start Claude 5h window after reset", "Claude 리셋 후 5시간 창 자동 시작"}, ¬
 	|calculating|:{"Calculating…", "계산 중…"}, ¬
 	|no_supported_cli|:{"No supported CLI or app installed", "설치된 지원 CLI나 앱이 없습니다"}, ¬
 	|no_agents_shown|:{"No agents switched on in Settings", "설정에서 표시할 에이전트를 켜세요"}, ¬
@@ -216,6 +220,7 @@ on serviceRefresh()
 	set fetchChanged to my pollFetch()
 	set cacheChanged to my reloadIfChanged()
 	if my startScheduledFetch(REFRESH_INTERVAL * (my refreshScale()), my isSuppressed()) then set fetchChanged to true
+	if my startAutoStartFetch(my nowEpoch(), my monotonicTime()) then set fetchChanged to true
 	if menuOpen then
 		-- With rows on screen, a fetch starting or ending only changes the footer.
 		if cacheChanged or (fetchChanged and usageRows is {}) or (rebuildWanted and not (my menuBusy())) then
@@ -264,6 +269,26 @@ on startScheduledFetch(interval, suppressed)
 	if not my fetchDue(my monotonicTime(), lastFetchStart, interval, suppressed) then return false
 	return my startFetch()
 end startScheduledFetch
+
+-- With auto-start on, the collector has to run once the Claude 5h window ends,
+-- also while nobody is looking.
+on autoStartFetchDue(rowList, nowE, uptime, lastStart)
+	if lastStart is not missing value and uptime - lastStart < AUTOSTART_RETRY then return false
+	repeat with r in rowList
+		if |agent| of r is "Claude" and |label| of r is "5h" and |error| of r is "" then
+			return nowE ≥ (|reset| of r) + 5
+		end if
+	end repeat
+	return false
+end autoStartFetchDue
+
+on startAutoStartFetch(nowE, uptime)
+	if not my autoStartEnabled() or "Claude" is in my hiddenAgents() then return false
+	if not my autoStartFetchDue(allRows, nowE, uptime, lastAutoStartFetch) then return false
+	if not (my startFetch()) then return false
+	set lastAutoStartFetch to uptime
+	return true
+end startAutoStartFetch
 
 -- Suppress background refresh while the display, screen or session is inactive.
 on isSuppressed()
@@ -1157,6 +1182,11 @@ on costsEnabled()
 	return my prefOnByDefault("costAnalysis")
 end costsEnabled
 
+on autoStartEnabled()
+	if autoStartOverride is not missing value then return autoStartOverride
+	return (current application's NSUserDefaults's standardUserDefaults()'s boolForKey:"autoStartClaude") as boolean
+end autoStartEnabled
+
 on prefOnByDefault(k)
 	set v to current application's NSUserDefaults's standardUserDefaults()'s objectForKey:k
 	if v is missing value then return true
@@ -1464,6 +1494,12 @@ on toggleCosts:sender
 	my setPref("costAnalysis", turnOn)
 	if turnOn then my fetchAgain()
 end toggleCosts:
+
+on toggleAutoStart:sender
+	set turnOn to not (my autoStartEnabled())
+	my setPref("autoStartClaude", turnOn)
+	if turnOn then my fetchAgain()
+end toggleAutoStart:
 
 -- A running fetch may have skipped what was just turned on. Then run another after it.
 on fetchAgain()
@@ -1983,6 +2019,7 @@ on settingsMenuItem()
 	m's setDelegate:me
 	m's addItem:(my iconMenuItem())
 	my addChoice(m, my tr("cost_analysis"), "toggleCosts:", "costAnalysis", my costsEnabled())
+	my addChoice(m, my tr("auto_start"), "toggleAutoStart:", "autoStartClaude", my autoStartEnabled())
 	m's addItem:(my languageMenuItem())
 	my addViewItem(m, my refreshRateView())
 	set settingsMenu to m
@@ -1994,7 +2031,7 @@ end settingsMenuItem
 -- Preferences and flags that change the menu's items. New rows clear builtState instead.
 on menuState()
 	set hasFooter to updatedEpoch > 0 or cacheReadFailed or fetchInFlight or fetchIssue is not ""
-	return {my isDark(), my uiLanguage(), my languageChoice(), my iconStyle(), my iconColored(), my paceDeltaEnabled(), my costsEnabled(), my refreshStep(), my agentOrder(), my hiddenAgents(), hasFooter, fetchInFlight and usageRows is {}}
+	return {my isDark(), my uiLanguage(), my languageChoice(), my iconStyle(), my iconColored(), my paceDeltaEnabled(), my costsEnabled(), my autoStartEnabled(), my refreshStep(), my agentOrder(), my hiddenAgents(), hasFooter, fetchInFlight and usageRows is {}}
 end menuState
 
 -- Building takes about 15 times as long as updating the times, so keep a menu that is still right.

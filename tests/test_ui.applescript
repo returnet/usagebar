@@ -515,6 +515,7 @@ on runCacheTests(ui, tempDir, fm)
 	set ui's styleOverride to "lowest"
 	set ui's paceDeltaOverride to true
 	set ui's costsOverride to true
+	set ui's autoStartOverride to false -- never the user's choice
 	set ui's nowOverride to 1010
 	set ui's uptimeOverride to 1010
 	set ui's theMenu to current application's NSMenu's alloc()'s init()
@@ -684,8 +685,12 @@ on runCacheTests(ui, tempDir, fm)
 	set mainTitles to items -3 thru -1 of (((ui's theMenu's itemArray())'s valueForKey:"title") as list)
 	my check("main menu actions", mainTitles, {"Refresh", "Settings", "Quit UsageBar"})
 	set optionTitles to ((ui's settingsMenu's itemArray())'s valueForKey:"title") as list
-	my check("settings options", optionTitles, {"Display", "Cost analysis", "Language", ""})
-	my check("settings hold the slider", ((ui's settingsMenu's itemAtIndex:3)'s view()) is not missing value, true)
+	my check("settings options", optionTitles, {"Display", "Cost analysis", "Start Claude 5h window after reset", "Language", ""})
+	my check("settings hold the slider", ((ui's settingsMenu's itemAtIndex:4)'s view()) is not missing value, true)
+
+	-- Auto-start runs a fetch once the Claude 5h window has ended, then waits before retrying.
+	set fiveRows to {{|agent|:"Claude", |label|:"5h", |error|:"", |reset|:1000}}
+	my check("auto-start fetch timing", {ui's autoStartFetchDue(fiveRows, 1004, 5000, missing value), ui's autoStartFetchDue(fiveRows, 1005, 5000, missing value), ui's autoStartFetchDue(fiveRows, 1005, 5000, 4500), ui's autoStartFetchDue(fiveRows, 1005, 5000, 4100), ui's autoStartFetchDue({}, 1005, 5000, missing value)}, {false, true, false, true, false})
 
 	-- A window that Agy switched off shows 0% and its error. Other errors show no percentage.
 	set savedRows to ui's usageRows

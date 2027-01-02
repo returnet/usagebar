@@ -17,6 +17,8 @@ property costAnalysisOverride : missing value -- tests only: overrides the app's
 property AGY_APP_TIMEOUT : 25
 property PATH_PREFIX : "PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH "
 property startedReads : {} -- {command, task} for reads that are already running
+property AUTOSTART_TIMEOUT : 30
+property AUTOSTART_RETRY : 900 -- at most one start attempt in this many seconds
 property APP_FOLDERS : {"/Applications", "~/Applications"} -- searched only when a CLI is missing
 
 on run argv
@@ -27,6 +29,9 @@ on run argv
 		my clearOldProbes(cdir)
 		set nowE to my nowEpoch()
 		set rowList to my collectRows(nowE)
+		try
+			set rowList to my autoStartClaude(rowList, cdir, nowE)
+		end try
 		try
 			set rowList to my keepClaudeRows(rowList, cdir & "/usage.json", nowE)
 		end try
@@ -194,6 +199,55 @@ on claudeLiveRows(nowE)
 	end if
 	return rowList
 end claudeLiveRows
+
+-- Opt-in: when the 5h window is over, send the smallest possible prompt to open the next one.
+-- Unlike everything else here, this uses quota.
+on autoStartClaude(rowList, cdir, nowE)
+	if not my autoStartOn() then return rowList
+	if not my autoStartDue(rowList, nowE) then return rowList
+	set claudeCmd to my claudeCommand(nowE)
+	if claudeCmd is "" then return rowList
+	set markerPath to cdir & "/claude-autostart"
+	try
+		set lastTry to (my readFile(markerPath)) as integer
+		if nowE - lastTry ≥ 0 and nowE - lastTry < AUTOSTART_RETRY then return rowList
+	end try
+	-- Record the attempt first, so that a failing command is not run on every refresh.
+	set stamp to current application's NSString's stringWithString:(my epochString(nowE))
+	if not ((stamp's writeToFile:markerPath atomically:true encoding:4 |error|:(missing value)) as boolean) then return rowList
+	my runWithDeadline(my claudeStartCommand(claudeCmd), AUTOSTART_TIMEOUT)
+	set liveRows to my claudeLiveRows(my nowEpoch())
+	if liveRows is {} then return rowList
+	repeat with r in rowList
+		if |agent| of r is not "Claude" then set end of liveRows to contents of r
+	end repeat
+	return liveRows
+end autoStartClaude
+
+on autoStartOn()
+	try
+		set prefs to current application's NSUserDefaults's standardUserDefaults()'s persistentDomainForName:"local.usagebar.UsageBar"
+		return (prefs's objectForKey:"autoStartClaude") as boolean
+	end try
+	return false
+end autoStartOn
+
+-- Only on figures read just now: they show the account's quota and no running 5h window.
+on autoStartDue(rowList, nowE)
+	set isLive to false
+	repeat with r in rowList
+		if |agent| of r is "Claude" and |error| of r is "" then
+			if |label| of r is "5h" and |reset| of r > nowE then return false
+			if |label| of r is "7d" and |remaining| of r ≤ 0 then return false
+			if |age| of r ≥ 0 and |age| of r < 1 then set isLive to true
+		end if
+	end repeat
+	return isLive
+end autoStartDue
+
+on claudeStartCommand(claudeCmd)
+	return "cd " & quoted form of my cacheDir() & " && " & PATH_PREFIX & "MAX_THINKING_TOKENS=0 " & claudeCmd & " -p hi --model haiku --effort low --system-prompt 'Reply with OK only.' --tools '' --safe-mode --no-session-persistence </dev/null"
+end claudeStartCommand
 
 on claudeAppMarker()
 	return my cacheDir() & "/claude-app-signed-out"

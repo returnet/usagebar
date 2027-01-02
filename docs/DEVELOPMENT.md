@@ -72,6 +72,8 @@ Timestamps are Unix epoch seconds. Durations and ages are in seconds unless spec
 
 The refresh interval slider stores its notch, 0 to 9, in `refreshStep` (5, the normal setting, when absent or invalid). `refreshScale` looks it up in `REFRESH_SCALES` and applies it to `OPEN_COOLDOWN` and `REFRESH_INTERVAL`. Data counts as stale after 600 seconds or two scaled background intervals, whichever is longer (`staleLimit`), so long intervals do not raise false warnings.
 
+The auto-start switch is the boolean `autoStartClaude` (off when absent). After reading quota, the collector's `autoStartClaude` sends `claudeStartCommand` when live rows show no running 5h window and weekly quota remains, then reads the quota again. The `claude-autostart` file in the cache folder holds the last attempt time; attempts are at least 900 seconds apart. The app's `autoStartFetchDue` starts the collector after the cached 5h reset even while background refresh is suppressed.
+
 The menu's Cost analysis switch is the boolean `costAnalysis` in the app's defaults domain (on when absent). The collector reads it at the start of accounting (`costAnalysisOn`). When off, it skips log scans and publishes only `plan`.
 
 Only the first row for each installed agent carries these optional fields. Older caches omit them and render the quota header without amounts.
